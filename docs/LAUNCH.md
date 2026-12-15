@@ -15,3 +15,14 @@ API tests now use a mocked payment provider (not real funds). The admin settleme
 
 ## Masinloc Connect integration
 Hatid is a service under Masinloc Connect, powered by SENZ. Branding uses the canonical public website's locked tokens and the existing mobile app's icon, not a new visual identity. The mobile app has an older ivory palette; use the website palette for Hatid per the supplied tricolor reference. All routes use the same identity. The Connect website and app must link to the verified hosted Hatid URL only after payment and deployment gates pass. This release still uses independent Hatid authentication and SQLite; shared Supabase identity and transactional data migration require a separate architecture review and implementation. No user data is transferred between systems by this branding change.
+
+## Assigned production domain
+- Public origin: https://pahaliw.masinloc-zambales.com
+- Customer: https://pahaliw.masinloc-zambales.com/customer/
+- Business: https://pahaliw.masinloc-zambales.com/merchant/
+- Rider: https://pahaliw.masinloc-zambales.com/rider/
+- Staff: https://pahaliw.masinloc-zambales.com/admin/
+- PayMongo webhook: https://pahaliw.masinloc-zambales.com/webhooks/paymongo
+- Registrar and authoritative DNS: GoDaddy. Create only the pahaliw DNS record(s) specified by the selected hosting service; do not change apex records or nameservers. Verify ownership, HTTPS and the live app before enabling ordering.
+- Deploy a single Node 22.13+ service with persistent storage and backups; do not deploy the SQLite database to an ephemeral filesystem. Keep HATID_ACCEPT_ORDERS=0 until all payment and operational release gates pass. Configure PUBLIC_URL to the origin above in the hosting environment.
+- The Masinloc Connect website and mobile app should link to this hostname after the production health and acceptance checks pass.
