@@ -1,0 +1,27 @@
+{
+  "name": "hatid-delivery",
+  "version": "1.0.0",
+  "description": "Hatid: delivery platform with customer, rider and admin apps",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/masinlocandher-max/Delivery-app.git"
+  },
+  "bugs": {
+    "url": "https://github.com/masinlocandher-max/Delivery-app/issues"
+  },
+  "homepage": "https://github.com/masinlocandher-max/Delivery-app#readme",
+  "dependencies": {
+    "express": "^4.22.3",
+    "leaflet": "1.9"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  }
+}

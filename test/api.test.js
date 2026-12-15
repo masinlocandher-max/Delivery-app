@@ -1,0 +1,161 @@
+process.env.DB_PATH = ':memory:';
+process.env.APP_SECRET = 'test-secret';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { open } = require('../server/db');
+const { createApp } = require('../server/app');
+
+let server, base;
+
+test.before(async () => {
+  const app = createApp(open());
+  await new Promise((r) => { server = app.listen(0, r); });
+  base = `http://127.0.0.1:${server.address().port}/api`;
+});
+test.after(() => { server.closeAllConnections?.(); server.close(); });
+
+async function call(method, path, { token, body } = {}) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, body: await res.json() };
+}
+const login = async (email) => (await call('POST', '/auth/login', { body: { email, password: 'password123' } })).body.token;
+
+test('login rejects wrong password and wrong app', async () => {
+  assert.equal((await call('POST', '/auth/login', { body: { email: 'customer@hatid.app', password: 'nope' } })).status, 401);
+  const r = await call('POST', '/auth/login', { body: { email: 'customer@hatid.app', password: 'password123', role: 'rider' } });
+  assert.equal(r.status, 403);
+});
+
+test('full delivery lifecycle: order → accept → pick up → deliver → rate', async () => {
+  const cust = await login('customer@hatid.app');
+  const rider = await login('rider@hatid.app');
+  const rider2 = await login('rider2@hatid.app');
+  const admin = await login('admin@hatid.app');
+
+  const merchants = (await call('GET', '/merchants', { token: cust })).body;
+  const m = (await call('GET', `/merchants/${merchants[0].id}`, { token: cust })).body;
+  const p = m.products[0];
+
+  // Client-supplied price is ignored.
+  const placed = await call('POST', '/orders', {
+    token: cust,
+    body: { merchant_id: m.id, lat: 14.5580, lng: 121.0210, address: '12 Paseo de Roxas, Makati', payment_method: 'cod',
+      items: [{ product_id: p.id, qty: 2, price: 1 }] },
+  });
+  assert.equal(placed.status, 200, JSON.stringify(placed.body));
+  const o = placed.body;
+  assert.equal(o.subtotal, p.price * 2);
+  assert.equal(o.total, o.subtotal + o.delivery_fee);
+  assert.equal(o.status, 'placed');
+
+  // Rider must be online to accept.
+  assert.equal((await call('POST', `/orders/${o.id}/accept`, { token: rider })).status, 400);
+  await call('POST', '/rider/status', { token: rider, body: { online: true } });
+  await call('POST', '/rider/status', { token: rider2, body: { online: true } });
+
+  const jobs = (await call('GET', '/rider/jobs', { token: rider })).body;
+  assert.ok(jobs.some((j) => j.id === o.id));
+  assert.equal(jobs[0].customer_phone, undefined, 'job board hides customer phone');
+
+  // Only one rider can win the job.
+  const [a, b] = await Promise.all([
+    call('POST', `/orders/${o.id}/accept`, { token: rider }),
+    call('POST', `/orders/${o.id}/accept`, { token: rider2 }),
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409]);
+  const winner = a.status === 200 ? rider : rider2;
+  const loser = a.status === 200 ? rider2 : rider;
+
+  // Customer can no longer cancel; loser cannot touch it.
+  assert.equal((await call('POST', `/orders/${o.id}/cancel`, { token: cust })).status, 400);
+  assert.equal((await call('POST', `/orders/${o.id}/advance`, { token: loser })).status, 404);
+
+  for (const expected of ['picked_up', 'in_transit', 'delivered']) {
+    const r = await call('POST', `/orders/${o.id}/advance`, { token: winner });
+    assert.equal(r.body.status, expected);
+  }
+  assert.equal((await call('POST', `/orders/${o.id}/advance`, { token: winner })).status, 400);
+
+  const rated = await call('POST', `/orders/${o.id}/rate`, { token: cust, body: { rating: 5, comment: 'Mabilis!' } });
+  assert.equal(rated.body.rating, 5);
+  assert.equal((await call('POST', `/orders/${o.id}/rate`, { token: cust, body: { rating: 1 } })).status, 400);
+
+  const earnings = (await call('GET', '/rider/earnings', { token: winner })).body;
+  assert.equal(earnings.all_time.trips, 1);
+  assert.equal(earnings.all_time.earned, o.rider_earning);
+
+  const stats = (await call('GET', '/admin/stats', { token: admin })).body;
+  assert.equal(stats.by_status.delivered, 1);
+  assert.equal(stats.avg_rating, 5);
+});
+
+test('customer can cancel a placed order; other customers cannot see it', async () => {
+  const cust = await login('customer@hatid.app');
+  const other = (await call('POST', '/auth/register', {
+    body: { name: 'Juan', email: 'juan@example.com', phone: '09170001111', password: 'longpassword' },
+  })).body.token;
+  const o = (await call('POST', '/orders', {
+    token: cust,
+    body: { merchant_id: 2, lat: 14.56, lng: 121.02, address: 'Ayala Avenue, Makati', items: [{ product_id: 5, qty: 1 }] },
+  })).body;
+  assert.equal((await call('GET', `/orders/${o.id}`, { token: other })).status, 404);
+  const c = await call('POST', `/orders/${o.id}/cancel`, { token: cust });
+  assert.equal(c.body.status, 'cancelled');
+});
+
+test('pending riders are blocked until approved by admin', async () => {
+  const pending = await login('newrider@hatid.app');
+  assert.equal((await call('GET', '/me', { token: pending })).body.status, 'pending');
+  assert.equal((await call('GET', '/rider/jobs', { token: pending })).status, 403);
+  const admin = await login('admin@hatid.app');
+  const users = (await call('GET', '/admin/users?role=rider', { token: admin })).body;
+  const ana = users.find((u) => u.email === 'newrider@hatid.app');
+  await call('PATCH', `/admin/users/${ana.id}`, { token: admin, body: { status: 'active' } });
+  assert.equal((await call('GET', '/rider/jobs', { token: pending })).status, 200);
+});
+
+test('admin can assign riders, manage menu and settings; others cannot', async () => {
+  const admin = await login('admin@hatid.app');
+  const cust = await login('customer@hatid.app');
+  assert.equal((await call('GET', '/admin/stats', { token: cust })).status, 403);
+
+  const s = await call('PUT', '/admin/settings', { token: admin, body: { base_fee: 5900 } });
+  assert.equal(s.body.base_fee, 5900);
+  assert.equal((await call('PUT', '/admin/settings', { token: admin, body: { rider_share_pct: 150 } })).status, 400);
+
+  const m = (await call('POST', '/admin/merchants', {
+    token: admin, body: { name: 'Test Bakery', category: 'Bakery', address: 'BGC', lat: 14.55, lng: 121.05 },
+  })).body;
+  const p = (await call('POST', `/admin/merchants/${m.id}/products`, { token: admin, body: { name: 'Pan de sal', price: 500 } })).body;
+  await call('PATCH', `/admin/products/${p.id}`, { token: admin, body: { available: false } });
+  const order = await call('POST', '/orders', {
+    token: cust, body: { merchant_id: m.id, lat: 14.55, lng: 121.05, address: 'BGC Taguig', items: [{ product_id: p.id, qty: 1 }] },
+  });
+  assert.equal(order.status, 400, 'sold-out item rejected');
+
+  await call('PATCH', `/admin/products/${p.id}`, { token: admin, body: { available: true } });
+  const o = (await call('POST', '/orders', {
+    token: cust, body: { merchant_id: m.id, lat: 14.55, lng: 121.05, address: 'BGC Taguig', items: [{ product_id: p.id, qty: 3 }] },
+  })).body;
+  assert.equal(o.delivery_fee, 5900);
+
+  const riders = (await call('GET', '/admin/users?role=rider', { token: admin })).body;
+  const free = riders.find((r) => r.status === 'active' && !r.active_jobs);
+  const assigned = await call('POST', `/admin/orders/${o.id}/assign`, { token: admin, body: { rider_id: free.id } });
+  assert.equal(assigned.body.status, 'accepted');
+  assert.equal(assigned.body.rider_id, free.id);
+});
+
+test('orders outside the delivery area are refused', async () => {
+  const cust = await login('customer@hatid.app');
+  const r = await call('POST', '/orders', {
+    token: cust, body: { merchant_id: 1, lat: 16.40, lng: 120.59, address: 'Baguio City', items: [{ product_id: 1, qty: 1 }] },
+  });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /outside our delivery area/);
+});

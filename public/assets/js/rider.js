@@ -1,0 +1,371 @@
+import {
+  createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field,
+  STATUS, isActive, ago, dateTime, authScreen, cap,
+} from './core.js';
+import { createMap } from './map.js';
+
+const session = createSession('rider');
+const api = createApi(session, () => logout());
+const root = document.getElementById('app');
+
+const state = {
+  me: null,
+  tab: 'jobs',     // jobs | earnings | account
+  jobs: [],
+  active: null,    // my current order
+  history: [],
+  earnings: null,
+  pos: null,       // { lat, lng }
+  simulate: false,
+};
+let stopEvents = null;
+let jobMap = null;
+let watchId = null;
+let simTimer = null;
+let lastSent = 0;
+
+const NEXT_ACTION = {
+  accepted: { label: 'I’ve picked up the order', hint: 'Confirm once the store hands you the items.' },
+  picked_up: { label: 'Start delivery', hint: 'Head to the customer’s pin.' },
+  in_transit: { label: 'Mark as delivered', hint: 'Hand over the order and collect payment if COD.' },
+};
+
+// ---------- boot ----------
+async function start() {
+  if (!session.token) return showAuth();
+  try {
+    state.me = await api('/me');
+    if (state.me.role !== 'rider') throw new Error('wrong role');
+  } catch {
+    session.clear();
+    return showAuth();
+  }
+  stopEvents?.();
+  stopEvents = connectEvents(session, {
+    order: onOrder,
+    jobs: () => { if (state.me.rider?.online && !state.active) refreshJobs(); },
+    account: () => start(),
+  });
+  if (state.me.status !== 'active') return renderPending();
+  if (state.me.rider.lat != null) state.pos = { lat: state.me.rider.lat, lng: state.me.rider.lng };
+  await refreshMine();
+  if (state.me.rider.online) { startTracking(); await refreshJobs(); }
+  render();
+}
+
+function showAuth() {
+  const vehicle = h('select', { name: 'vehicle' },
+    h('option', { value: 'motorcycle' }, 'Motorcycle'), h('option', { value: 'bicycle' }, 'Bicycle'), h('option', { value: 'car' }, 'Car'));
+  mount(root, authScreen({
+    app: 'rider', api, session, onReady: start,
+    title: 'Ride with Hatid',
+    tagline: 'Choose your hours, see the pay before you accept, and get paid for every trip.',
+    demo: { email: 'rider@hatid.app', password: 'password123' },
+    extraRegisterFields: () => [
+      field('Vehicle', vehicle),
+      field('Plate number', h('input', { name: 'plate', placeholder: 'Leave blank for bicycle' })),
+      h('p.faint', 'New rider accounts are reviewed by our team before you can accept jobs.'),
+    ],
+  }));
+}
+
+function logout() {
+  stopTracking();
+  stopEvents?.();
+  session.clear();
+  showAuth();
+}
+
+function renderPending() {
+  mount(root, h('div.phone',
+    h('header.topbar', h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'rider'))),
+    h('div.page',
+      h('div.empty', h('div.big', '⏳'),
+        h('h2', state.me.status === 'suspended' ? 'Account suspended' : 'Almost there'),
+        h('p.muted', { style: { marginTop: '8px' } }, state.me.status === 'suspended'
+          ? 'Your rider account is on hold. Please contact the ops team.'
+          : 'Our team is reviewing your application. This page updates on its own once you’re approved.')),
+      h('button.btn.block', { onclick: logout }, 'Sign out'))));
+}
+
+// ---------- data ----------
+async function refreshMine() {
+  const mine = await api('/orders');
+  state.active = mine.find((o) => isActive(o.status)) || null;
+  state.history = mine.filter((o) => !isActive(o.status));
+}
+async function refreshJobs() {
+  try { state.jobs = await api('/rider/jobs'); } catch { state.jobs = []; }
+  if (state.tab === 'jobs' && !state.active) render();
+}
+
+function onOrder(o) {
+  if (o.rider_id === state.me.id && isActive(o.status)) {
+    const wasNew = !state.active || state.active.id !== o.id;
+    state.active = o;
+    if (wasNew) { toast(`New job assigned: ${o.code}`, 'green'); state.tab = 'jobs'; render(); } else updateJob();
+  } else if (state.active && state.active.id === o.id) {
+    // Cancelled or reassigned away from me.
+    state.active = null;
+    toast(o.status === 'cancelled' ? `Order ${o.code} was cancelled` : `Order ${o.code} was reassigned`, 'red');
+    refreshMine().then(refreshJobs).then(render);
+  }
+}
+
+// ---------- location ----------
+function sendLocation(force) {
+  if (!state.pos || !state.me.rider?.online) return;
+  const now = Date.now();
+  if (!force && now - lastSent < 4000) return;
+  lastSent = now;
+  api('/rider/location', { method: 'POST', body: state.pos }).catch(() => {});
+}
+
+function setPos(lat, lng) {
+  state.pos = { lat, lng };
+  jobMap?.setMarker('me', lat, lng, '🛵', 'rider');
+  sendLocation();
+}
+
+function startTracking() {
+  if (state.simulate || watchId !== null || !navigator.geolocation) return;
+  watchId = navigator.geolocation.watchPosition(
+    (p) => setPos(p.coords.latitude, p.coords.longitude),
+    () => { /* permission denied: rider can use the simulator */ },
+    { enableHighAccuracy: true, maximumAge: 5000 });
+}
+function stopTracking() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  clearInterval(simTimer);
+  simTimer = null;
+}
+
+// Demo mode: glide toward the current target so the customer map moves.
+function toggleSimulate() {
+  state.simulate = !state.simulate;
+  stopTracking();
+  if (state.simulate) {
+    state.pos ||= { lat: 14.5547, lng: 121.0244 };
+    simTimer = setInterval(() => {
+      const o = state.active;
+      if (!o || !state.pos) return;
+      const target = ['accepted'].includes(o.status) ? [o.merchant_lat, o.merchant_lng] : [o.lat, o.lng];
+      const dLat = target[0] - state.pos.lat;
+      const dLng = target[1] - state.pos.lng;
+      const dist = Math.hypot(dLat, dLng);
+      const step = 0.0006; // ~65 m per tick
+      if (dist < step) setPos(target[0], target[1]);
+      else setPos(state.pos.lat + (dLat / dist) * step, state.pos.lng + (dLng / dist) * step);
+    }, 1500);
+    toast('Simulated GPS on — you’ll move toward the next stop');
+  } else {
+    startTracking();
+    toast('Using device GPS');
+  }
+  render();
+}
+
+// ---------- layout ----------
+function render() {
+  if (!state.me || state.me.status !== 'active') return;
+  jobMap = null;
+  const views = { jobs: viewJobs, earnings: viewEarnings, account: viewAccount };
+  mount(root, h('div.phone', views[state.tab](), tabbar()));
+  if (state.tab === 'jobs' && state.active) initJobMap();
+}
+
+function tabbar() {
+  const tab = (id, ico, label) => h('button', {
+    class: state.tab === id ? 'active' : '',
+    onclick: async () => {
+      state.tab = id;
+      if (id === 'earnings') state.earnings = await api('/rider/earnings').catch(() => null);
+      if (id === 'earnings' || id === 'account') await refreshMine();
+      render();
+    },
+  }, h('span.ico', ico), label);
+  return h('nav.tabbar', tab('jobs', '🛵', 'Jobs'), tab('earnings', '💰', 'Earnings'), tab('account', '👤', 'Account'));
+}
+
+function dutyCard() {
+  const on = !!state.me.rider.online;
+  return h('div.duty', { class: on ? 'on' : '' },
+    h('div', h('h2', on ? 'You’re online' : 'You’re offline'),
+      h('p', on ? (state.active ? 'On a delivery' : 'Waiting for jobs nearby') : 'Go online to start receiving jobs')),
+    h('button.switch-toggle', {
+      class: on ? 'on' : '',
+      'aria-label': on ? 'Go offline' : 'Go online',
+      onclick: async (e) => {
+        if (on && state.active) return toast('Finish your current delivery before going offline', 'red');
+        const r = await busy(e.target, () => api('/rider/status', { method: 'POST', body: { online: !on } }));
+        if (!r) return;
+        state.me.rider = r;
+        if (r.online) { startTracking(); sendLocation(true); await refreshJobs(); } else { stopTracking(); state.simulate = false; }
+        render();
+      },
+    }));
+}
+
+// ---------- jobs ----------
+function viewJobs() {
+  const head = h('header.topbar',
+    h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'rider')),
+    h('span.faint', state.me.name.split(' ')[0]));
+  if (state.active) return [head, h('div.page', dutyCard(), h('div.map.tall', { id: 'job-map' }), h('div.stack', { id: 'job-info' }))];
+
+  const online = !!state.me.rider.online;
+  return [head, h('div.page',
+    dutyCard(),
+    online && h('div.row.between', h('div.section-title', `${state.jobs.length} job${state.jobs.length === 1 ? '' : 's'} available`),
+      h('button.link', { onclick: () => refreshJobs() }, 'Refresh')),
+    online && state.jobs.map(jobCard),
+    online && !state.jobs.length && h('div.empty', h('div.big', '📭'), 'No open jobs right now.', h('br'), 'New ones appear here automatically.'),
+    !online && h('div.empty', h('div.big', '😴'), 'You’re off duty. Flip the switch when you’re ready to ride.'))];
+}
+
+function distanceFromMe(lat, lng) {
+  if (!state.pos) return null;
+  const r = (x) => (x * Math.PI) / 180;
+  const s = Math.sin(r(lat - state.pos.lat) / 2) ** 2 + Math.cos(r(state.pos.lat)) * Math.cos(r(lat)) * Math.sin(r(lng - state.pos.lng) / 2) ** 2;
+  return Math.round(12742 * Math.asin(Math.sqrt(s)) * 1.3 * 10) / 10;
+}
+
+function jobCard(o) {
+  const toStore = distanceFromMe(o.merchant_lat, o.merchant_lng);
+  return h('div.card.job',
+    h('div.row.between',
+      h('div', h('div.pay', money(o.rider_earning)), h('div.faint', `${o.distance_km} km trip${toStore != null ? ` · ${toStore} km to store` : ''}`)),
+      h('span.faint', ago(o.created_at))),
+    h('div.route',
+      h('span.ic.a'), h('div', h('b', o.merchant_name), h('div.faint', o.merchant_address)),
+      h('span.line'), h('span'),
+      h('span.ic.b'), h('div', h('b', 'Drop-off'), h('div.faint', o.address))),
+    h('div.row.between',
+      h('span.faint', `${o.items.reduce((s, i) => s + i.qty, 0)} items · ${o.payment_method === 'cod' ? `Collect ${money(o.total)} cash` : 'Prepaid'}`),
+      h('button.btn.primary', {
+        onclick: async (e) => {
+          const r = await busy(e.target, () => api(`/orders/${o.id}/accept`, { method: 'POST' }));
+          if (r) { state.active = r; toast('Job accepted. Head to the store.', 'green'); render(); } else refreshJobs();
+        },
+      }, 'Accept job')));
+}
+
+function initJobMap() {
+  const el = document.getElementById('job-map');
+  if (!el || !state.active) return;
+  jobMap = createMap(el, { center: [state.active.merchant_lat, state.active.merchant_lng] });
+  updateJob(true);
+}
+
+function mapsLink(lat, lng) {
+  return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving`;
+}
+
+function updateJob(fit = false) {
+  const o = state.active;
+  const info = document.getElementById('job-info');
+  if (!o || !info) return render();
+  const toStore = o.status === 'accepted';
+  if (jobMap) {
+    jobMap.setMarker('store', o.merchant_lat, o.merchant_lng, o.merchant_emoji);
+    jobMap.setMarker('home', o.lat, o.lng, '🏠', 'home');
+    if (state.pos) jobMap.setMarker('me', state.pos.lat, state.pos.lng, '🛵', 'rider');
+    jobMap.setRoute([state.pos ? [state.pos.lat, state.pos.lng] : null, toStore ? [o.merchant_lat, o.merchant_lng] : [o.lat, o.lng]]);
+    if (fit) jobMap.fit(50);
+  }
+  const next = NEXT_ACTION[o.status];
+  const stop = toStore
+    ? { title: 'Pick up at', name: `${o.merchant_emoji} ${o.merchant_name}`, addr: o.merchant_address, lat: o.merchant_lat, lng: o.merchant_lng }
+    : { title: 'Deliver to', name: o.customer_name, addr: o.address, lat: o.lat, lng: o.lng };
+
+  mount(info,
+    h('div.row.between', h('div', h('div.faint', `${o.code} · ${STATUS[o.status].short}`), h('h2', stop.title)), badge(o.status)),
+    h('div.card.stack',
+      h('h3', stop.name),
+      h('p.muted', stop.addr),
+      !toStore && o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
+      h('div.row.wrap',
+        h('a.btn.small', { href: mapsLink(stop.lat, stop.lng), target: '_blank', rel: 'noopener' }, '🧭 Navigate'),
+        !toStore && o.customer_phone && h('a.btn.small', { href: `tel:${o.customer_phone}` }, '📞 Call customer'),
+        h('button.btn.small', { onclick: toggleSimulate }, state.simulate ? '■ Stop simulated GPS' : '▶ Simulate GPS'))),
+    next && h('div.stack',
+      h('button.btn.primary.block.big', {
+        onclick: async (e) => {
+          if (o.status === 'in_transit' && !confirm(o.payment_method === 'cod' ? `Confirm you collected ${money(o.total)} and handed over the order?` : 'Confirm the order was handed over?')) return;
+          const r = await busy(e.target, () => api(`/orders/${o.id}/advance`, { method: 'POST' }));
+          if (!r) return;
+          if (r.status === 'delivered') {
+            toast(`Delivered! +${money(r.rider_earning)}`, 'green');
+            state.active = null;
+            if (state.simulate) toggleSimulate();
+            await refreshMine();
+            await refreshJobs();
+            render();
+          } else {
+            state.active = r;
+            updateJob(true);
+          }
+        },
+      }, next.label),
+      h('p.faint', { style: { textAlign: 'center' } }, next.hint)),
+    h('div.card.stack',
+      h('div.row.between', h('h4', 'Order items'), h('span.faint', `${o.items.reduce((s, i) => s + i.qty, 0)} items`)),
+      h('div.list', o.items.map((i) => h('div.row.between', h('span', `${i.qty} × ${i.name}`)))),
+      h('div.divider'),
+      h('div.summary-line.total',
+        h('span', o.payment_method === 'cod' ? 'Collect cash' : 'Prepaid — collect nothing'),
+        h('span.num', o.payment_method === 'cod' ? money(o.total) : '₱0.00')),
+      h('div.summary-line', h('span', 'Your earning'), h('span.num', money(o.rider_earning)))));
+}
+
+// ---------- earnings ----------
+function viewEarnings() {
+  const e = state.earnings;
+  const block = (title, s) => h('div.card.stack',
+    h('div.row.between', h('h3', title), h('span.faint', `${s.trips} trip${s.trips === 1 ? '' : 's'}`)),
+    h('div.eta', money(s.earned)),
+    s.cod_collected > 0 && h('p.faint', `Cash collected from customers: ${money(s.cod_collected)} — remit per your payout agreement.`));
+  return [
+    h('header.topbar', h('h2', 'Earnings')),
+    h('div.page',
+      !e ? h('div.empty', 'Loading…') : [
+        block('Today', e.today),
+        h('div.kpis',
+          h('div.kpi', h('div.v', money(e.week.earned).replace('.00', '')), h('div.l', 'Last 7 days')),
+          h('div.kpi', h('div.v', e.all_time.trips), h('div.l', 'All trips')),
+          h('div.kpi', h('div.v', e.rating.avg ? `${e.rating.avg}★` : '—'), h('div.l', `${e.rating.count} ratings`))),
+        h('div.section-title', 'Recent trips'),
+        h('div.card', h('div.list', state.history.slice(0, 20).map((o) => h('div.row.between',
+          h('div', h('b', o.merchant_name), h('div.faint', `${o.code} · ${dateTime(o.created_at)}`)),
+          h('div.right', o.status === 'delivered' ? h('b.num', `+${money(o.rider_earning)}`) : badge(o.status),
+            o.rating && h('div.faint', '★'.repeat(o.rating)))))),
+        !state.history.length && h('div.empty', 'No trips yet.')),
+      ]),
+  ];
+}
+
+// ---------- account ----------
+function viewAccount() {
+  const me = state.me;
+  return [
+    h('header.topbar', h('h2', 'Account')),
+    h('div.page',
+      h('div.card.person', h('div.avatar.green', me.name.split(' ').map((p) => p[0]).slice(0, 2).join('')),
+        h('div.grow', h('h3', me.name), h('p.faint', me.email), h('p.faint', me.phone))),
+      h('div.card.stack',
+        h('div.row.between', h('span.muted', 'Vehicle'), h('b', cap(me.rider.vehicle))),
+        h('div.row.between', h('span.muted', 'Plate'), h('b', me.rider.plate || '—')),
+        h('div.row.between', h('span.muted', 'Location sharing'), h('b', state.simulate ? 'Simulated' : watchId !== null ? 'Device GPS' : 'Off')),
+        h('div.row.between', h('span.muted', 'Last position'), h('span.faint', state.pos ? `${state.pos.lat.toFixed(4)}, ${state.pos.lng.toFixed(4)}` : '—'))),
+      h('button.btn.danger.block', {
+        onclick: async () => {
+          if (state.active) return toast('Finish your delivery before signing out', 'red');
+          if (me.rider.online) await api('/rider/status', { method: 'POST', body: { online: false } }).catch(() => {});
+          logout();
+        },
+      }, 'Sign out')),
+  ];
+}
+
+start();
