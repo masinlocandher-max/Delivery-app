@@ -76,7 +76,6 @@ function showAuth() {
     app: 'customer', api, session, onReady: start,
     title: 'Hungry? Need something?',
     tagline: 'Sign in to order from stores near you and track every step to your door.',
-    demo: { email: 'customer@hatid.app', password: 'password123' },
   }));
 }
 
@@ -373,8 +372,7 @@ function viewCheckout() {
     field('Note for rider (optional)', notesInput)),
   h('div.stack',
     h('h3', 'Payment'),
-    h('label.choice', h('input', { type: 'radio', name: 'payment', value: 'cod', checked: true }), h('div.grow', h('b', 'Cash on delivery'), h('div.faint', 'Pay the rider when your order arrives'))),
-    h('label.choice', h('input', { type: 'radio', name: 'payment', value: 'ewallet' }), h('div.grow', h('b', 'E-wallet'), h('div.faint', 'Marked as prepaid. Connect a payment provider before going live.')))),
+    h('label.choice', h('input', { type: 'radio', name: 'payment', value: 'ewallet', checked: true }), h('div.grow', h('b', 'Pay online'), h('div.faint', 'Payment must be confirmed before dispatch. No cash on delivery.')))),
   h('div.card', quoteEl),
   placeBtn);
 

@@ -90,7 +90,6 @@ function showAuth() {
     app: 'admin', api, session, onReady: start, allowRegister: false,
     title: 'Operations console',
     tagline: 'Dispatch, riders, stores and pricing — all in one place.',
-    demo: { email: 'admin@hatid.app', password: 'password123' },
   }));
 }
 function logout() { stopEvents?.(); session.clear(); showAuth(); }

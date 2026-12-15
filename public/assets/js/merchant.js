@@ -61,7 +61,6 @@ function showAuth() {
     app: 'merchant', api, session, onReady: start,
     title: 'Hatid for Business',
     tagline: 'Receive orders, prepare them, and hand off to a rider — all from one screen.',
-    demo: { email: 'store@hatid.app', password: 'password123' },
     extraRegisterFields: () => [
       h('div.section-title', 'Your business'),
       field('Business name', h('input', { name: 'store_name', required: true })),

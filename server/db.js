@@ -12,6 +12,10 @@ function open() {
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
   migrate(db);
   seed(db);
+  if (process.env.NODE_ENV === 'production') {
+    const demo = db.prepare("SELECT password_hash FROM users WHERE email LIKE '%@hatid.app'").all();
+    if (demo.some(u => require('./auth').verifyPassword('password123', u.password_hash))) throw new Error('Demo credentials detected; use a clean production database');
+  }
   return db;
 }
 
@@ -105,6 +109,12 @@ function migrate(db) {
     );
   `);
   upgrade(db);
+  db.exec(`CREATE TABLE IF NOT EXISTS prepaid_checkouts (
+    reference TEXT PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES users(id),
+    session_id TEXT UNIQUE, checkout_url TEXT, snapshot TEXT NOT NULL,
+    amount INTEGER NOT NULL, order_id INTEGER UNIQUE REFERENCES orders(id),
+    payment_id TEXT UNIQUE, created_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );`);
 }
 
 // Bring databases created by earlier versions up to the current schema.
@@ -145,7 +155,16 @@ function seed(db) {
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) insertSetting.run(k, String(v));
 
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
-  if (count > 0 || process.env.SEED === '0') return;
+  if (process.env.NODE_ENV === 'production' && process.env.SEED === '1') throw new Error('Demo seeding forbidden in production');
+  if (count > 0) return;
+  if (process.env.SEED !== '1') {
+    const email = process.env.ADMIN_EMAIL, password = process.env.ADMIN_PASSWORD;
+    if (email || password || process.env.NODE_ENV === 'production') {
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password || password.length < 16 || password.length > 100) throw new Error('Set ADMIN_EMAIL and ADMIN_PASSWORD (16–100 characters) for first startup');
+      db.prepare("INSERT INTO users(role,name,email,password_hash,status) VALUES('admin','Hatid administrator',?,?,'active')").run(email.toLowerCase(),hashPassword(password));
+    }
+    return;
+  }
 
   const addUser = db.prepare(
     'INSERT INTO users (role, name, email, phone, password_hash, status) VALUES (?, ?, ?, ?, ?, ?)'

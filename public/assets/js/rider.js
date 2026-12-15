@@ -62,7 +62,6 @@ function showAuth() {
     app: 'rider', api, session, onReady: start,
     title: 'Ride with Hatid',
     tagline: 'Choose your hours, see the pay before you accept, and get paid for every trip.',
-    demo: { email: 'rider@hatid.app', password: 'password123' },
     extraRegisterFields: () => [
       field('Vehicle', vehicle),
       field('Plate number', h('input', { name: 'plate', placeholder: 'Leave blank for bicycle' })),
@@ -178,7 +177,7 @@ function gpsNotice() {
       h('div.row.wrap', { style: { marginTop: '8px' } },
         h('button.btn.small', { onclick: retryGps }, 'Try again'),
         !online && h('button.btn.small', { onclick: (e) => goOnline(e.target, { skipGps: true }) }, 'Go online without GPS'),
-        h('button.btn.small', { onclick: startDemoGps }, 'Demo: simulate GPS'))));
+        null)));
 }
 async function retryGps(e) {
   const btn = e?.target;
@@ -353,7 +352,7 @@ function jobCard(o) {
       h('span.ic.a'), h('div', h('b', o.merchant_name), h('div.faint', o.merchant_address),
         o.merchant_owner_id && o.store_status !== 'new' && h('div.faint', o.store_status === 'ready' ? '✅ Ready for pickup' : '🍳 Being prepared')),
       h('span.line'), h('span'),
-      h('span.ic.b'), h('div', h('b', 'Drop-off'), h('div.faint', o.address))),
+      h('span.ic.b'), h('div', h('b', 'Drop-off'), h('div.faint', 'Exact address after acceptance'))),
     h('div.row.between',
       h('span.faint', `${o.items.reduce((s, i) => s + i.qty, 0)} items · ${o.payment_method === 'cod' ? `Collect ${money(o.total)} cash` : 'Prepaid'}`),
       h('button.btn.primary', {
@@ -409,7 +408,7 @@ function updateJob(fit = false) {
       h('div.row.wrap',
         h('a.btn.small', { href: mapsLink(stop.lat, stop.lng), target: '_blank', rel: 'noopener' }, '🧭 Navigate'),
         !toStore && o.customer_phone && h('a.btn.small', { href: `tel:${o.customer_phone}` }, '📞 Call customer'),
-        h('button.btn.small', { onclick: toggleSimulate }, state.simulate ? '■ Stop simulated GPS' : '▶ Simulate GPS'))),
+        null)),
     next && h('div.stack',
       h('button.btn.primary.block.big', {
         disabled: waitingForStore,

@@ -28,6 +28,21 @@ function createApp(db) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '100kb' }));
+  app.use((req,res,next)=>{
+    res.set('X-Content-Type-Options','nosniff');res.set('X-Frame-Options','DENY');res.set('Referrer-Policy','no-referrer');
+    if(req.path.startsWith('/api/'))res.set('Cache-Control','no-store');
+    next();
+  });
+  const attempts=new Map();
+  function limitAuth(req,res,next){
+    const now=Date.now();
+    for(const [k,v] of attempts)if(v.until<=now)attempts.delete(k);
+    const key=req.ip,a=attempts.get(key)||{count:0,until:now+600000};
+    if(attempts.size>=10000&&!attempts.has(key))return next(new HttpError(429,'Try again later'));
+    a.count++;attempts.set(key,a);
+    if(a.count>30){res.set('Retry-After','600');return next(new HttpError(429,'Too many attempts'));}
+    next();
+  }
 
   // ---------- helpers ----------
   const getSettings = () => {
@@ -93,7 +108,11 @@ function createApp(db) {
 
   // What each role is allowed to see of an order.
   function viewFor(user, o) {
-    if ((user.role === 'rider' && o.rider_id !== user.id) || user.role === 'merchant') {
+    if (user.role === 'rider' && o.rider_id !== user.id) {
+      const {customer_phone,customer_name,customer_id,address,lat,lng,notes,events,rating_comment,...rest}=o;
+      return rest;
+    }
+    if (user.role === 'merchant') {
       // Riders browsing the open job board don't get the customer's phone number.
       const { customer_phone, ...rest } = o;
       return rest;
@@ -131,7 +150,8 @@ function createApp(db) {
     const o = loadOrder(id);
     if (!o) return;
     events.toUsers([o.customer_id], 'order', o);
-    events.toUsers([o.rider_id, previousRiderId], 'order', o);
+    events.toUsers([o.rider_id], 'order', o);
+    if(previousRiderId && previousRiderId!==o.rider_id)events.toUsers([previousRiderId],'order',{id:o.id,code:o.code,status:o.status,rider_id:o.rider_id});
     events.toRole('admin', 'order', o);
     if (o.merchant_owner_id) {
       const { customer_phone, ...forStore } = o;
@@ -177,7 +197,7 @@ function createApp(db) {
   api.use(authenticate);
 
   // ---------- auth ----------
-  api.post('/auth/register', h((req) => {
+  api.post('/auth/register', limitAuth, h((req) => {
     const b = req.body || {};
     const role = ['rider', 'merchant'].includes(b.role) ? b.role : 'customer';
     const name = str(b.name, 'Name', { max: 80 });
@@ -218,7 +238,7 @@ function createApp(db) {
     return { token: issueToken(user), user: publicUser(user) };
   }));
 
-  api.post('/auth/login', h((req) => {
+  api.post('/auth/login', limitAuth, h((req) => {
     const b = req.body || {};
     const email = str(b.email, 'Email').toLowerCase();
     const password = str(b.password, 'Password', { max: 100 });
@@ -270,7 +290,9 @@ function createApp(db) {
     const [lat, lng] = coords(b.lat, b.lng);
     const address = str(b.address, 'Delivery address', { min: 5, max: 200 });
     const notes = str(b.notes, 'Notes', { optional: true, max: 300 });
-    const payment = b.payment_method === 'ewallet' ? 'ewallet' : 'cod';
+    if (b.payment_method !== 'ewallet') fail(400,'Prepaid online payment is required; COD is unavailable');
+    fail(503,'Online checkout is not available until payment verification is configured');
+    const payment = 'ewallet';
     if (!Array.isArray(b.items) || b.items.length === 0) fail(400, 'Your cart is empty');
     if (b.items.length > 50) fail(400, 'Too many items');
 
@@ -389,9 +411,9 @@ function createApp(db) {
     return { ok: true };
   }));
 
-  api.get('/rider/jobs', requireRole('rider'), h(() => {
+  api.get('/rider/jobs', requireRole('rider'), h((req) => {
     const ids = db.prepare(`SELECT id FROM orders WHERE status = 'placed' AND rider_id IS NULL ORDER BY id`).all();
-    return ids.map((r) => { const { customer_phone, ...o } = loadOrder(r.id); return o; });
+    return ids.map(r=>viewFor(req.user,loadOrder(r.id)));
   }));
 
   api.post('/orders/:id/accept', requireRole('rider'), h((req) => {
