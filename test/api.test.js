@@ -43,6 +43,7 @@ async function rawCall(method, path, { token, body } = {}) {
   return { status: res.status, body: await res.json() };
 }
 async function call(method,path,args={}){
+  if(method==='POST'&&path==='/auth/register')args={...args,body:{...args.body,accepted_terms:true}};
   if(method==='POST'&&path==='/orders'){
     const r=await rawCall(method,path,{...args,body:{...args.body,payment_method:'ewallet'}});
     if(r.status!==200)return r;
@@ -357,4 +358,18 @@ test('COD rejected and unpaid checkout never appears in dispatch; verification i
   const listed=(await rawCall('GET','/rider/jobs',{token:rider})).body.find(o=>o.id===first.body.order.id);
   assert.equal(listed.address,undefined);
   assert.equal(listed.lat,undefined);
+});
+
+test('guest can browse active catalog but cannot access orders or order without an account',async()=>{
+  const stores=await rawCall('GET','/catalog/merchants');
+  assert.equal(stores.status,200);assert.ok(stores.body.length);
+  assert.ok(!stores.body.some(m=>m.owner_id!==undefined||m.owner_name!==undefined));
+  const menu=await rawCall('GET','/catalog/merchants/'+stores.body[0].id);
+  assert.equal(menu.status,200);assert.ok(menu.body.products.length);
+  assert.equal((await rawCall('GET','/catalog/products?q=rice')).status,200);
+  assert.equal((await rawCall('GET','/orders')).status,401);
+  assert.equal((await rawCall('POST','/orders',{body:{payment_method:'ewallet'}})).status,401);
+  const body={name:'Guest Example',email:'guest-consent@example.com',phone:'09171234567',password:'examplepass'};
+  assert.equal((await rawCall('POST','/auth/register',{body})).status,400);
+  assert.equal((await rawCall('POST','/auth/register',{body:{...body,accepted_terms:true}})).status,200);
 });

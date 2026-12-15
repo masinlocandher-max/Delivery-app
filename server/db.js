@@ -117,6 +117,7 @@ function migrate(db) {
     amount INTEGER NOT NULL, order_id INTEGER UNIQUE REFERENCES orders(id),
     payment_id TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','paid','expired')), created_at TEXT NOT NULL DEFAULT(datetime('now'))
   );
+  CREATE TABLE IF NOT EXISTS customer_consents(user_id INTEGER NOT NULL REFERENCES users(id),policy_version TEXT NOT NULL,accepted_at TEXT NOT NULL DEFAULT(datetime('now')),PRIMARY KEY(user_id,policy_version));
   CREATE TABLE IF NOT EXISTS verification_reviews(
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), reviewer_id INTEGER NOT NULL REFERENCES users(id),
     reference TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now'))

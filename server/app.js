@@ -202,6 +202,7 @@ function createApp(db) {
   api.post('/auth/register', limitAuth, h((req) => {
     const b = req.body || {};
     const role = ['rider', 'merchant'].includes(b.role) ? b.role : 'customer';
+    if(role==='customer' && b.accepted_terms!==true)fail(400,'Accept the terms and privacy notice to register');
     const name = str(b.name, 'Name', { max: 80 });
     const email = str(b.email, 'Email', { max: 120 }).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Email looks invalid');
@@ -224,6 +225,7 @@ function createApp(db) {
       const status = role === 'customer' ? 'active' : 'pending';
       const r = db.prepare('INSERT INTO users (role, name, email, phone, password_hash, status) VALUES (?, ?, ?, ?, ?, ?)')
         .run(role, name, email, phone, hashPassword(password), status);
+      if(role==='customer')db.prepare("INSERT INTO customer_consents(user_id,policy_version) VALUES(?,'2026-12-16-draft')").run(r.lastInsertRowid);
       if (role === 'rider') {
         const vehicle = ['motorcycle', 'bicycle', 'car'].includes(b.vehicle) ? b.vehicle : 'motorcycle';
         db.prepare('INSERT INTO riders (user_id, vehicle, plate) VALUES (?, ?, ?)')
@@ -274,6 +276,27 @@ function createApp(db) {
     if(!user||user.status==='suspended')return next(new HttpError(403,'Account unavailable'));
     events.subscribe(req,res,user);
   });
+
+  // ---------- public catalog: no accounts, order information or owner identifiers ----------
+  api.get('/catalog/merchants',h(()=>{
+    return db.prepare(`SELECT m.id,m.name,m.category,m.emoji,m.address,m.lat,m.lng,m.prep_minutes,
+      (SELECT COUNT(*) FROM products p WHERE p.merchant_id=m.id AND p.available=1) AS product_count
+      FROM merchants m WHERE m.active=1 ORDER BY m.name LIMIT 500`).all();
+  }));
+  api.get('/catalog/merchants/:id',h(req=>{
+    const m=db.prepare('SELECT id,name,category,emoji,address,lat,lng,prep_minutes FROM merchants WHERE active=1 AND id=?').get(req.params.id);
+    if(!m)fail(404,'Store not available');
+    m.products=db.prepare('SELECT id,name,description,price FROM products WHERE merchant_id=? AND available=1 ORDER BY id LIMIT 1000').all(m.id);
+    return m;
+  }));
+  api.get('/catalog/products',h(req=>{
+    const q=typeof req.query.q==='string'?req.query.q.trim().slice(0,100):'';
+    const like='%'+q+'%';
+    return db.prepare(`SELECT p.id,p.name,p.description,p.price,m.id AS merchant_id,m.name AS merchant_name,m.category
+      FROM products p JOIN merchants m ON m.id=p.merchant_id
+      WHERE p.available=1 AND m.active=1 AND (p.name LIKE ? OR m.name LIKE ? OR p.description LIKE ? OR m.category LIKE ?)
+      ORDER BY p.id LIMIT 100`).all(like,like,like,like);
+  }));
 
   // ---------- catalog ----------
   api.get('/merchants', requireRole(), h((req) => {
