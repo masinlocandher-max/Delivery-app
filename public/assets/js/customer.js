@@ -3,6 +3,7 @@ import {
   STATUS, STEPS, isActive, time, dateTime, ago, authScreen, cap,
 } from './core.js';
 import { createMap } from './map.js';
+import { getPosition, permissionState, roadKm, formatDistance } from './geo.js';
 
 const session = createSession('customer');
 const api = createApi(session, () => logout());
@@ -19,6 +20,8 @@ const state = {
   orders: new Map(),
   cart: loadCart(),   // { merchant_id, merchant_name, items: { [productId]: { id, name, price, qty } } }
   location: loadLocation(),
+  here: null,         // live GPS fix { lat, lng, accuracy }
+  gpsError: null,
 };
 let stopEvents = null;
 let trackMap = null;
@@ -52,6 +55,8 @@ async function start() {
     order: (o) => onOrderUpdate(o),
     rider_location: (p) => onRiderLocation(p),
   });
+  // Only ask the browser for location without a tap if the user already allowed it.
+  if (await permissionState() === 'granted') locate({ quiet: true });
   const [merchants, orders] = await Promise.all([api('/merchants'), api('/orders')]);
   state.merchants = merchants;
   for (const o of orders) state.orders.set(o.id, o);
@@ -146,9 +151,45 @@ function render() {
 }
 
 // ---------- home ----------
+async function locate({ quiet = false } = {}) {
+  try {
+    state.here = await getPosition();
+    state.gpsError = null;
+  } catch (e) {
+    state.gpsError = e.message;
+    if (!quiet) toast(e.message, 'red');
+  }
+  if (state.view === 'home') render();
+  return state.here;
+}
+
+// Where distances are measured from: live GPS first, then the last delivery address.
+const origin = () => state.here || state.location;
+
+function storeDistance(m) {
+  const o = origin();
+  return o ? roadKm(o.lat, o.lng, m.lat, m.lng) : null;
+}
+
+function locationBar() {
+  if (state.here) {
+    return h('button.locbar', { onclick: () => locate() },
+      h('span', '📍'), h('div.grow', h('b', 'Near your current location'), h('span.faint', `GPS accurate to about ${formatDistance(state.here.accuracy / 1000)}`)),
+      h('span.faint', 'Refresh'));
+  }
+  return h('button.locbar', { onclick: (e) => { e.currentTarget.disabled = true; locate(); } },
+    h('span', '📍'),
+    h('div.grow', h('b', state.location ? `Showing stores near ${state.location.address}` : 'Turn on location'),
+      h('span.faint', state.gpsError || 'See the stores closest to you and set your drop-off faster')),
+    h('span.link', 'Use GPS'));
+}
+
 function viewHome() {
   const cats = ['All', ...new Set(state.merchants.map((m) => m.category))];
-  const list = state.merchants.filter((m) => state.category === 'All' || m.category === state.category);
+  const list = state.merchants
+    .filter((m) => state.category === 'All' || m.category === state.category)
+    .map((m) => ({ ...m, km: storeDistance(m) }))
+    .sort((a, b) => (a.km ?? 0) - (b.km ?? 0));
   const active = [...state.orders.values()].find((o) => isActive(o.status));
   return [
     h('header.topbar',
@@ -160,14 +201,17 @@ function viewHome() {
       h('section.hero',
         h('h1', 'What do you need today?'),
         h('p', 'Food, groceries, medicine — from stores near you, tracked live to your door.')),
+      locationBar(),
       h('div.chips', cats.map((c) => h('button.chip', { class: c === state.category ? 'active' : '', onclick: () => { state.category = c; render(); } }, c))),
-      h('div.section-title', `${list.length} store${list.length === 1 ? '' : 's'} open now`),
+      h('div.section-title', `${list.length} store${list.length === 1 ? '' : 's'} open now${origin() ? ' · nearest first' : ''}`),
       h('div.stack', list.map((m) => h('button.store', { onclick: () => openStore(m.id) },
         h('div.store-icon', m.emoji),
         h('div.grow',
           h('h3', m.name),
           h('p.faint', `${m.category} · ${m.address}`),
-          h('p.faint', `Ready in ~${m.prep_minutes} min`)),
+          h('p.faint', m.km != null
+            ? `${formatDistance(m.km)} away · arrives in ~${m.prep_minutes + Math.ceil(m.km * 4) + 5} min`
+            : `Ready in ~${m.prep_minutes} min`)),
         h('span.faint', '→')))),
       !list.length && h('div.empty', h('div.big', '🏪'), 'No stores in this category yet.')),
   ];
@@ -219,7 +263,13 @@ function viewCheckout() {
   if (!state.cart) return [h('header.topbar', h('button.back-btn', { onclick: () => go('home') }, '← Back')),
     h('div.page', h('div.empty', h('div.big', '🛒'), 'Your cart is empty.'))];
 
-  const loc = state.location || { lat: 14.5580, lng: 121.0210, address: '' };
+  // Start the pin at live GPS if we have it, else the saved address, else the city centre.
+  const loc = state.here
+    ? { lat: state.here.lat, lng: state.here.lng, address: state.location?.address || '' }
+    : { ...(state.location || { lat: 14.5580, lng: 121.0210, address: '' }) };
+  const pinNote = h('p.faint', state.here
+    ? `Pin set from your GPS (accurate to about ${formatDistance(state.here.accuracy / 1000)}). Tap the map to adjust.`
+    : 'Tap the map to move your pin to the exact drop-off point.');
   let quote = null;
   const mapEl = h('div.map');
   const quoteEl = h('div.stack');
@@ -249,23 +299,33 @@ function viewCheckout() {
     map.setMarker('home', lat, lng, '🏠', 'home');
     refreshQuote();
   };
+  const useFix = (fix) => {
+    state.here = fix;
+    setLoc(fix.lat, fix.lng);
+    map.setYou(fix);
+    map.center(fix.lat, fix.lng, 17);
+    pinNote.textContent = fix.accuracy > 100
+      ? `GPS is only accurate to about ${formatDistance(fix.accuracy / 1000)} here — tap the map to put the pin exactly at your door.`
+      : `Pin set from your GPS (accurate to about ${formatDistance(fix.accuracy / 1000)}). Tap the map to adjust.`;
+  };
   let map;
   setTimeout(() => {
-    map = createMap(mapEl, { center: [loc.lat, loc.lng], zoom: 15, onClick: setLoc });
+    map = createMap(mapEl, { center: [loc.lat, loc.lng], zoom: 15, onClick: setLoc, onLocate: useFix });
+    if (state.here) map.setYou(state.here);
     const store = state.merchants.find((x) => x.id === state.cart.merchant_id);
     if (store) map.setMarker('store', store.lat, store.lng, store.emoji);
     map.setMarker('home', loc.lat, loc.lng, '🏠', 'home');
     map.fit(50);
   });
   refreshQuote();
+  // First order with no saved address: try GPS straight away so the pin starts in the right place.
+  if (!state.here && !state.location) setTimeout(() => getPosition().then(useFix).catch(() => {}), 60);
 
-  const useGps = (e) => {
-    if (!navigator.geolocation) return toast('Location is not available on this device', 'red');
-    e.target.disabled = true;
-    navigator.geolocation.getCurrentPosition(
-      (pos) => { e.target.disabled = false; setLoc(pos.coords.latitude, pos.coords.longitude); map?.map?.setView([loc.lat, loc.lng], 16); },
-      () => { e.target.disabled = false; toast('Could not get your location. Tap the map instead.', 'red'); },
-      { enableHighAccuracy: true, timeout: 8000 });
+  const useGps = async (e) => {
+    const btn = e.target;
+    btn.disabled = true;
+    try { useFix(await getPosition({ maxAge: 0 })); } catch (err) { toast(err.message, 'red'); }
+    btn.disabled = false;
   };
 
   const items = Object.values(state.cart.items);
@@ -302,7 +362,7 @@ function viewCheckout() {
   h('div.stack',
     h('div.row.between', h('h3', 'Deliver to'), h('button.link', { type: 'button', onclick: useGps }, '📍 Use my location')),
     mapEl,
-    h('p.faint', 'Tap the map to move your pin to the exact drop-off point.'),
+    pinNote,
     field('Address details', addressInput),
     field('Note for rider (optional)', notesInput)),
   h('div.stack',

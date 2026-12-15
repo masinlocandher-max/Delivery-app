@@ -238,3 +238,38 @@ test('new business sign-up stays hidden until an admin approves it', async () =>
   assert.ok(after.some((m) => m.name === 'Liza’s Lugawan'));
   assert.equal((await call('GET', '/store', { token: reg.body.token })).status, 200);
 });
+
+test('GPS: rider steps are stamped with location; store sets its pin from GPS', async () => {
+  const owner = await login('store@hatid.app');
+  const cust = await login('customer@hatid.app');
+  const rider = await login('rider@hatid.app');
+  const mine = (await call('GET', '/store', { token: owner })).body;
+
+  const moved = await call('PATCH', '/store', { token: owner, body: { lat: 14.5561, lng: 121.0171 } });
+  assert.equal(moved.body.lat, 14.5561);
+  assert.equal((await call('PATCH', '/store', { token: owner, body: { lat: 200, lng: 0 } })).status, 400);
+
+  const o = (await call('POST', '/orders', {
+    token: cust,
+    body: { merchant_id: mine.id, lat: 14.557, lng: 121.018, address: 'Rufino St, Makati', items: [{ product_id: mine.products[0].id, qty: 1 }] },
+  })).body;
+  await call('POST', '/rider/status', { token: rider, body: { online: true } });
+  await call('POST', `/orders/${o.id}/accept`, { token: rider, body: { lat: 14.5547, lng: 121.0244, accuracy: 12 } });
+  await call('POST', `/orders/${o.id}/store-status`, { token: owner });
+  await call('POST', `/orders/${o.id}/store-status`, { token: owner });
+  // Garbage coordinates are ignored instead of blocking the rider.
+  const picked = (await call('POST', `/orders/${o.id}/advance`, { token: rider, body: { lat: 'x', lng: null } })).body;
+  assert.equal(picked.status, 'picked_up');
+  await call('POST', `/orders/${o.id}/advance`, { token: rider, body: { lat: 14.5565, lng: 121.0178, accuracy: 20 } });
+  const done = (await call('POST', `/orders/${o.id}/advance`, { token: rider, body: { lat: 14.5571, lng: 121.0179, accuracy: 9 } })).body;
+
+  const byStatus = Object.fromEntries(done.events.map((e) => [e.status, e]));
+  assert.equal(byStatus.accepted.accuracy, 12);
+  assert.equal(byStatus.picked_up.lat, null);
+  assert.equal(byStatus.delivered.lat, 14.5571);
+
+  const admin = await login('admin@hatid.app');
+  const r = (await call('GET', '/admin/users?role=rider', { token: admin })).body.find((u) => u.email === 'rider@hatid.app');
+  assert.equal(r.lat, 14.5571);
+  assert.equal(r.accuracy, 9);
+});

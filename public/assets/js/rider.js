@@ -3,6 +3,7 @@ import {
   STATUS, isActive, ago, dateTime, authScreen, cap,
 } from './core.js';
 import { createMap } from './map.js';
+import { getPosition, watchPosition, distanceKm, formatDistance } from './geo.js';
 
 const session = createSession('rider');
 const api = createApi(session, () => logout());
@@ -15,12 +16,13 @@ const state = {
   active: null,    // my current order
   history: [],
   earnings: null,
-  pos: null,       // { lat, lng }
+  pos: null,       // { lat, lng, accuracy, at }  latest fix
+  gpsError: null,
   simulate: false,
 };
 let stopEvents = null;
 let jobMap = null;
-let watchId = null;
+let stopWatch = null;
 let simTimer = null;
 let lastSent = 0;
 
@@ -47,7 +49,7 @@ async function start() {
     account: () => start(),
   });
   if (state.me.status !== 'active') return renderPending();
-  if (state.me.rider.lat != null) state.pos = { lat: state.me.rider.lat, lng: state.me.rider.lng };
+  if (state.me.rider.lat != null) state.pos = { lat: state.me.rider.lat, lng: state.me.rider.lng, accuracy: state.me.rider.accuracy, at: 0 };
   await refreshMine();
   if (state.me.rider.online) { startTracking(); await refreshJobs(); }
   render();
@@ -118,27 +120,91 @@ function sendLocation(force) {
   const now = Date.now();
   if (!force && now - lastSent < 4000) return;
   lastSent = now;
-  api('/rider/location', { method: 'POST', body: state.pos }).catch(() => {});
+  const { lat, lng, accuracy } = state.pos;
+  api('/rider/location', { method: 'POST', body: { lat, lng, accuracy } }).catch(() => {});
 }
 
-function setPos(lat, lng) {
-  state.pos = { lat, lng };
+// The fix sent with accept / pick-up / delivered taps, so ops can see where each step happened.
+const stamp = () => (state.pos && Date.now() - state.pos.at < 120000
+  ? { lat: state.pos.lat, lng: state.pos.lng, accuracy: state.pos.accuracy }
+  : {});
+
+function setPos(lat, lng, accuracy = 10) {
+  state.pos = { lat, lng, accuracy: Math.round(accuracy), at: Date.now() };
+  state.gpsError = null;
   jobMap?.setMarker('me', lat, lng, '🛵', 'rider');
   sendLocation();
+  updateGps();
 }
 
 function startTracking() {
-  if (state.simulate || watchId !== null || !navigator.geolocation) return;
-  watchId = navigator.geolocation.watchPosition(
-    (p) => setPos(p.coords.latitude, p.coords.longitude),
-    () => { /* permission denied: rider can use the simulator */ },
-    { enableHighAccuracy: true, maximumAge: 5000 });
+  if (state.simulate || stopWatch) return;
+  stopWatch = watchPosition(
+    (fix) => setPos(fix.lat, fix.lng, fix.accuracy),
+    (err) => { state.gpsError = err.message; updateGps(); });
 }
 function stopTracking() {
-  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-  watchId = null;
+  stopWatch?.();
+  stopWatch = null;
   clearInterval(simTimer);
   simTimer = null;
+}
+
+// ---------- GPS status ----------
+function gpsQuality() {
+  if (state.simulate) return { cls: 'weak', text: 'Simulated GPS (demo)' };
+  if (state.gpsError && (!state.pos || Date.now() - state.pos.at > 60000)) return { cls: 'off', text: 'GPS off' };
+  if (!state.pos || !state.pos.at) return { cls: '', text: 'Finding GPS…' };
+  const age = Math.round((Date.now() - state.pos.at) / 1000);
+  const acc = state.pos.accuracy;
+  const when = age < 5 ? 'live' : `${age}s ago`;
+  if (age > 60 || acc > 100) return { cls: 'weak', text: `Weak GPS · ±${acc} m · ${when}` };
+  return { cls: 'good', text: `GPS ±${acc} m · ${when}` };
+}
+function gpsPill() {
+  const q = gpsQuality();
+  return h('span.gps', { id: 'gps-pill', class: q.cls }, h('span.dot', { class: q.cls === 'good' ? 'on' : '' }), q.text);
+}
+function gpsNotice() {
+  if (!state.me.rider?.online || state.simulate || !state.gpsError) return null;
+  return h('div.notice.bad', { id: 'gps-notice' }, h('span', '⚠️'),
+    h('div.grow', h('b', 'We can’t see your location'), h('div', state.gpsError),
+      h('div', { style: { marginTop: '6px', fontSize: '13px' } }, 'Customers and the store can’t track you, and new jobs may go to other riders.'),
+      h('div.row.wrap', { style: { marginTop: '8px' } },
+        h('button.btn.small', { onclick: retryGps }, 'Try again'),
+        h('button.btn.small', { onclick: toggleSimulate }, 'Demo: simulate GPS'))));
+}
+async function retryGps(e) {
+  try {
+    const fix = await busy(e?.target, () => getPosition({ maxAge: 0 }));
+    if (fix) { setPos(fix.lat, fix.lng, fix.accuracy); stopTracking(); startTracking(); render(); }
+  } catch { /* busy() already showed the error */ }
+}
+// Refresh the pill and live distance in place, without redrawing the map.
+function updateGps() {
+  const pill = document.getElementById('gps-pill');
+  if (pill) pill.replaceWith(gpsPill());
+  const notice = document.getElementById('gps-notice');
+  if (notice && !state.gpsError) notice.remove();
+  const dist = document.getElementById('stop-dist');
+  if (dist && state.active) dist.replaceWith(stopDistance(state.active));
+}
+setInterval(updateGps, 5000);
+
+function nextStop(o) {
+  return o.status === 'accepted' ? [o.merchant_lat, o.merchant_lng] : [o.lat, o.lng];
+}
+function kmToStop(o) {
+  if (!state.pos) return null;
+  const [lat, lng] = nextStop(o);
+  return distanceKm(state.pos.lat, state.pos.lng, lat, lng);
+}
+function stopDistance(o) {
+  const km = kmToStop(o);
+  if (km == null) return h('span.faint', { id: 'stop-dist' }, 'Distance unknown — no GPS');
+  const arrived = km * 1000 <= 150 + (state.pos.accuracy || 0);
+  return h('span', { id: 'stop-dist', class: arrived ? 'badge tone-green' : 'faint' },
+    arrived ? '📍 You’ve arrived' : `${formatDistance(km)} away (straight line)`);
 }
 
 // Demo mode: glide toward the current target so the customer map moves.
@@ -146,17 +212,18 @@ function toggleSimulate() {
   state.simulate = !state.simulate;
   stopTracking();
   if (state.simulate) {
-    state.pos ||= { lat: 14.5547, lng: 121.0244 };
+    state.gpsError = null;
+    setPos(state.pos?.lat ?? 14.5547, state.pos?.lng ?? 121.0244, 8);
     simTimer = setInterval(() => {
       const o = state.active;
       if (!o || !state.pos) return;
-      const target = ['accepted'].includes(o.status) ? [o.merchant_lat, o.merchant_lng] : [o.lat, o.lng];
+      const target = nextStop(o);
       const dLat = target[0] - state.pos.lat;
       const dLng = target[1] - state.pos.lng;
       const dist = Math.hypot(dLat, dLng);
       const step = 0.0006; // ~65 m per tick
-      if (dist < step) setPos(target[0], target[1]);
-      else setPos(state.pos.lat + (dLat / dist) * step, state.pos.lng + (dLng / dist) * step);
+      if (dist < step) setPos(target[0], target[1], 8);
+      else setPos(state.pos.lat + (dLat / dist) * step, state.pos.lng + (dLng / dist) * step, 8);
     }, 1500);
     toast('Simulated GPS on — you’ll move toward the next stop');
   } else {
@@ -191,13 +258,22 @@ function tabbar() {
 function dutyCard() {
   const on = !!state.me.rider.online;
   return h('div.duty', { class: on ? 'on' : '' },
-    h('div', h('h2', on ? 'You’re online' : 'You’re offline'),
-      h('p', on ? (state.active ? 'On a delivery' : 'Waiting for jobs nearby') : 'Go online to start receiving jobs')),
+    h('div.stack', { style: { gap: '6px' } }, h('h2', on ? 'You’re online' : 'You’re offline'),
+      h('p', on ? (state.active ? 'On a delivery' : 'Waiting for jobs nearby') : 'Go online to start receiving jobs'),
+      on && h('div', gpsPill())),
     h('button.switch-toggle', {
       class: on ? 'on' : '',
       'aria-label': on ? 'Go offline' : 'Go online',
       onclick: async (e) => {
         if (on && state.active) return toast('Finish your current delivery before going offline', 'red');
+        if (!on && !state.simulate) {
+          // Riders need a location before taking jobs: it's how customers and stores track them.
+          try {
+            const fix = await busy(e.target, () => getPosition({ maxAge: 0 }));
+            if (!fix) { state.gpsError = 'Location is needed to go online.'; return render(); }
+            setPos(fix.lat, fix.lng, fix.accuracy);
+          } catch { return; }
+        }
         const r = await busy(e.target, () => api('/rider/status', { method: 'POST', body: { online: !on } }));
         if (!r) return;
         state.me.rider = r;
@@ -217,6 +293,7 @@ function viewJobs() {
   const online = !!state.me.rider.online;
   return [head, h('div.page',
     dutyCard(),
+    gpsNotice(),
     online && h('div.row.between', h('div.section-title', `${state.jobs.length} job${state.jobs.length === 1 ? '' : 's'} available`),
       h('button.link', { onclick: () => refreshJobs() }, 'Refresh')),
     online && state.jobs.map(jobCard),
@@ -246,7 +323,7 @@ function jobCard(o) {
       h('span.faint', `${o.items.reduce((s, i) => s + i.qty, 0)} items · ${o.payment_method === 'cod' ? `Collect ${money(o.total)} cash` : 'Prepaid'}`),
       h('button.btn.primary', {
         onclick: async (e) => {
-          const r = await busy(e.target, () => api(`/orders/${o.id}/accept`, { method: 'POST' }));
+          const r = await busy(e.target, () => api(`/orders/${o.id}/accept`, { method: 'POST', body: stamp() }));
           if (r) { state.active = r; toast('Job accepted. Head to the store.', 'green'); render(); } else refreshJobs();
         },
       }, 'Accept job')));
@@ -255,7 +332,10 @@ function jobCard(o) {
 function initJobMap() {
   const el = document.getElementById('job-map');
   if (!el || !state.active) return;
-  jobMap = createMap(el, { center: [state.active.merchant_lat, state.active.merchant_lng] });
+  jobMap = createMap(el, {
+    center: [state.active.merchant_lat, state.active.merchant_lng],
+    onLocate: (fix) => { if (!state.simulate) setPos(fix.lat, fix.lng, fix.accuracy); jobMap.center(fix.lat, fix.lng); },
+  });
   updateJob(true);
 }
 
@@ -288,6 +368,7 @@ function updateJob(fit = false) {
     h('div.card.stack',
       h('h3', stop.name),
       h('p.muted', stop.addr),
+      stopDistance(o),
       toStore && o.merchant_owner_id && h('span.badge', { class: o.store_status === 'ready' ? 'tone-green' : 'tone-amber' }, kitchen),
       !toStore && o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
       h('div.row.wrap',
@@ -298,8 +379,15 @@ function updateJob(fit = false) {
       h('button.btn.primary.block.big', {
         disabled: waitingForStore,
         onclick: async (e) => {
+          // Warn (but don't block) when GPS says the rider is far from where this step should happen.
+          if (o.status !== 'picked_up' && !state.simulate) {
+            const km = kmToStop(o);
+            const place = o.status === 'accepted' ? 'the store' : 'the drop-off pin';
+            if (km != null && km * 1000 > 500 + (state.pos.accuracy || 0)
+              && !confirm(`Your GPS shows you ${formatDistance(km)} from ${place}. Continue anyway? This will be noted on the order.`)) return;
+          }
           if (o.status === 'in_transit' && !confirm(o.payment_method === 'cod' ? `Confirm you collected ${money(o.total)} and handed over the order?` : 'Confirm the order was handed over?')) return;
-          const r = await busy(e.target, () => api(`/orders/${o.id}/advance`, { method: 'POST' }));
+          const r = await busy(e.target, () => api(`/orders/${o.id}/advance`, { method: 'POST', body: stamp() }));
           if (!r) return;
           if (r.status === 'delivered') {
             toast(`Delivered! +${money(r.rider_earning)}`, 'green');
@@ -362,8 +450,9 @@ function viewAccount() {
       h('div.card.stack',
         h('div.row.between', h('span.muted', 'Vehicle'), h('b', cap(me.rider.vehicle))),
         h('div.row.between', h('span.muted', 'Plate'), h('b', me.rider.plate || '—')),
-        h('div.row.between', h('span.muted', 'Location sharing'), h('b', state.simulate ? 'Simulated' : watchId !== null ? 'Device GPS' : 'Off')),
-        h('div.row.between', h('span.muted', 'Last position'), h('span.faint', state.pos ? `${state.pos.lat.toFixed(4)}, ${state.pos.lng.toFixed(4)}` : '—'))),
+        h('div.row.between', h('span.muted', 'Location sharing'), h('b', state.simulate ? 'Simulated' : stopWatch ? 'Device GPS' : 'Off')),
+        h('div.row.between', h('span.muted', 'Last position'), h('span.faint', state.pos ? `${state.pos.lat.toFixed(5)}, ${state.pos.lng.toFixed(5)} (±${state.pos.accuracy ?? '?'} m)` : '—')),
+        h('div.row.between', h('span.muted', 'GPS'), gpsPill())),
       h('button.btn.danger.block', {
         onclick: async () => {
           if (state.active) return toast('Finish your delivery before signing out', 'red');

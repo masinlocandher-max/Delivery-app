@@ -262,3 +262,21 @@ tr.clickable:hover td { background: #fcfbf9; }
 .portal .ico { font-size: 30px; }
 .portal .go { margin-top: auto; font-weight: 700; color: var(--green); padding-top: 10px; }
 .portal code { font-size: 12px; background: var(--line-2); padding: 2px 6px; border-radius: 6px; }
+
+/* GPS */
+.map-locate { width: 34px; height: 34px; border-radius: 8px; border: 2px solid rgba(0, 0, 0, .2); background: #fff; cursor: pointer; font-size: 16px; display: grid; place-items: center; background-clip: padding-box; }
+.map-locate:hover { background: #f4f4f4; }
+.map-locate.busy { animation: pulse-btn 1s infinite; }
+@keyframes pulse-btn { 50% { opacity: .4; } }
+.locbar { display: flex; align-items: center; gap: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; width: 100%; text-align: left; cursor: pointer; }
+.locbar .grow b { display: block; font-size: 14px; }
+.gps { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 99px; background: var(--line-2); color: var(--ink-2); }
+.gps.good { background: var(--green-2); color: var(--green); }
+.gps.weak { background: var(--amber-2); color: var(--amber); }
+.gps.off { background: var(--red-2); color: var(--red); }
+.notice { border-radius: var(--radius); padding: 12px 14px; font-size: 14px; display: flex; gap: 10px; align-items: flex-start; }
+.notice.warn { background: var(--amber-2); color: #7a5214; }
+.notice.bad { background: var(--red-2); color: var(--red); }
+.geo-flag { font-size: 12px; font-weight: 600; }
+.geo-flag.ok { color: var(--green); }
+.geo-flag.far { color: var(--red); }

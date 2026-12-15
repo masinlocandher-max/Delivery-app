@@ -2,6 +2,8 @@ import {
   createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
   isActive, ago, time, authScreen, cap, plural,
 } from './core.js';
+import { createMap } from './map.js';
+import { getPosition, roadKm, formatDistance } from './geo.js';
 
 const session = createSession('merchant');
 const api = createApi(session, () => logout());
@@ -30,7 +32,7 @@ async function start() {
     return showAuth();
   }
   stopEvents?.();
-  stopEvents = connectEvents(session, { order: onOrder, account: () => start() });
+  stopEvents = connectEvents(session, { order: onOrder, rider_location: onRiderLocation, account: () => start() });
   if (state.me.status !== 'active') return renderPending();
   const [store, orders] = await Promise.all([api('/store'), api('/orders?limit=200')]);
   state.store = store;
@@ -42,14 +44,18 @@ function showAuth() {
   const lat = h('input', { type: 'hidden', name: 'lat' });
   const lng = h('input', { type: 'hidden', name: 'lng' });
   const pinNote = h('span.field-hint', 'Optional. Our team confirms your pin before you go live.');
-  const useLocation = (e) => {
-    if (!navigator.geolocation) return toast('Location is not available on this device', 'red');
-    e.target.disabled = true;
-    navigator.geolocation.getCurrentPosition((p) => {
-      lat.value = p.coords.latitude; lng.value = p.coords.longitude;
-      e.target.textContent = '📍 Pin saved from this device';
+  const useLocation = async (e) => {
+    const btn = e.target;
+    btn.disabled = true;
+    try {
+      const fix = await getPosition({ maxAge: 0 });
+      lat.value = fix.lat; lng.value = fix.lng;
+      btn.textContent = `📍 Pin saved (accurate to about ${formatDistance(fix.accuracy / 1000)})`;
       pinNote.textContent = 'Make sure you’re at the store when you tap this.';
-    }, () => { e.target.disabled = false; toast('Couldn’t get your location', 'red'); }, { timeout: 8000 });
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.message, 'red');
+    }
   };
   mount(root, authScreen({
     app: 'merchant', api, session, onReady: start,
@@ -101,6 +107,26 @@ function chime() {
       o.stop(ctx.currentTime + i * 0.18 + 0.3);
     });
   } catch { /* audio not allowed yet */ }
+}
+
+// Live rider position while they're heading to the store.
+function riderKm(o) {
+  if (o.rider_lat == null || !o.rider_id) return null;
+  return roadKm(o.rider_lat, o.rider_lng, state.store.lat, state.store.lng);
+}
+function riderLine(o) {
+  if (!o.rider_name) return h('span.faint', { id: `rider-${o.id}` }, '🔎 Finding a rider…');
+  const km = o.status === 'accepted' ? riderKm(o) : null;
+  let where = 'assigned';
+  if (km != null) where = km < 0.15 ? 'is at your store' : `is ${formatDistance(km)} away · ~${Math.max(1, Math.ceil(km * 4))} min`;
+  return h('span.faint', { id: `rider-${o.id}` }, `🛵 ${o.rider_name} ${where}`);
+}
+function onRiderLocation(p) {
+  const o = state.orders.get(p.order_id);
+  if (!o) return;
+  o.rider_lat = p.lat;
+  o.rider_lng = p.lng;
+  document.getElementById(`rider-${o.id}`)?.replaceWith(riderLine(o));
 }
 
 function onOrder(o) {
@@ -198,7 +224,7 @@ function ticket(o) {
     h('div.list', o.items.map((i) => h('div.row', h('b', { style: { minWidth: '34px' } }, `${i.qty}×`), h('span.grow', i.name)))),
     o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
     h('div.row.between',
-      h('span.faint', o.rider_name ? `🛵 ${o.rider_name} assigned` : '🔎 Finding a rider…'),
+      riderLine(o),
       h('b.num', money(o.subtotal))),
     step && h('button.btn.block', {
       class: step.tone,
@@ -292,6 +318,44 @@ async function setOpen(btn, open) {
   if (r) { state.store = { ...state.store, ...r }; toast(open ? 'Your store is open' : 'Store closed — customers can’t order', open ? 'green' : 'ink'); render(); }
 }
 
+// The pickup pin riders navigate to. Owners can fix it with their phone's GPS while standing at the store.
+function pinCard() {
+  const s = state.store;
+  const mapEl = h('div.map', { style: { height: '200px' } });
+  const status = h('p.faint', 'Riders navigate to this pin. If it’s off, stand at your store’s entrance and tap the button.');
+  let map;
+  setTimeout(() => {
+    map = createMap(mapEl, { center: [s.lat, s.lng], zoom: 17, locate: false });
+    map.setMarker('store', s.lat, s.lng, s.emoji);
+  }, 30);
+  const setFromGps = async (e) => {
+    const btn = e.target;
+    btn.disabled = true;
+    try {
+      const fix = await getPosition({ maxAge: 0 });
+      const moved = roadKm(s.lat, s.lng, fix.lat, fix.lng) / 1.3;
+      map?.setYou(fix);
+      map?.center(fix.lat, fix.lng, 17);
+      if (fix.accuracy > 50 && !confirm(`Your GPS is only accurate to about ${formatDistance(fix.accuracy / 1000)} right now. Use it anyway? Going near a door or window usually helps.`)) return;
+      if (!confirm(`Move your pickup pin ${formatDistance(moved)} to where you are now?`)) return;
+      const r = await api('/store', { method: 'PATCH', body: { lat: fix.lat, lng: fix.lng } });
+      state.store = { ...state.store, ...r };
+      map?.setMarker('store', r.lat, r.lng, s.emoji);
+      status.textContent = `Pin updated (accurate to about ${formatDistance(fix.accuracy / 1000)}). Riders will use the new pin from now on.`;
+      toast('Pickup pin updated', 'green');
+    } catch (err) {
+      toast(err.message, 'red');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  return h('div.card.stack',
+    h('h4', 'Pickup pin'),
+    mapEl,
+    status,
+    h('button.btn', { onclick: setFromGps }, '📍 Set pin to my current location'));
+}
+
 function viewStore() {
   const s = state.store;
   const st = state.stats;
@@ -322,7 +386,8 @@ function viewStore() {
               if (r) { state.store = { ...state.store, ...r }; toast('Prep time saved — used for customer arrival estimates'); }
             },
           }, 'Save'))),
-        h('p.faint', 'To change your name, address or map pin, contact the Hatid team.')),
+        h('p.faint', 'To change your business name or address, contact the Hatid team.')),
+      pinCard(),
       h('div.card.person', h('div.avatar', state.me.name.split(' ').map((x) => x[0]).slice(0, 2).join('')),
         h('div.grow', h('b', state.me.name), h('p.faint', state.me.email), h('p.faint', state.me.phone))),
       h('button.btn.danger.block', { onclick: logout }, 'Sign out'))];

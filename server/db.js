@@ -33,6 +33,7 @@ function migrate(db) {
       plate TEXT,
       online INTEGER NOT NULL DEFAULT 0,
       lat REAL, lng REAL,
+      accuracy REAL,
       last_seen TEXT
     );
     CREATE TABLE IF NOT EXISTS merchants (
@@ -95,6 +96,7 @@ function migrate(db) {
       status TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',
       actor_id INTEGER,
+      lat REAL, lng REAL, accuracy REAL,  -- where the rider was when they tapped this step
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE TABLE IF NOT EXISTS settings (
@@ -111,6 +113,10 @@ function upgrade(db) {
   if (!cols('merchants').includes('owner_id')) {
     db.exec('ALTER TABLE merchants ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
   }
+  for (const c of ['lat', 'lng', 'accuracy']) {
+    if (!cols('order_events').includes(c)) db.exec(`ALTER TABLE order_events ADD COLUMN ${c} REAL`);
+  }
+  if (!cols('riders').includes('accuracy')) db.exec('ALTER TABLE riders ADD COLUMN accuracy REAL');
   if (!cols('orders').includes('store_status')) {
     db.exec(`ALTER TABLE orders ADD COLUMN store_status TEXT NOT NULL DEFAULT 'new' CHECK (store_status IN ('new','preparing','ready'))`);
   }

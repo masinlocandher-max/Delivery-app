@@ -55,6 +55,19 @@ The rider can't mark the order picked up until the store marks it **ready**. Sto
 
 Business owners sign up in the business app. The store is created closed and hidden; approving the owner in **Admin → Businesses** opens it. Suspending an owner closes their store. Owners only see their own store's orders and never see customer phone numbers.
 
+## GPS
+
+Every app uses the device's location (browsers only share it over HTTPS, or on `localhost`). Each map has a 📍 button that shows where you are.
+
+| App | What GPS does |
+| --- | --- |
+| Customer | Stores are sorted nearest-first with distance and arrival time. Checkout starts the drop-off pin at the customer's GPS and warns when the signal is too weak to trust. |
+| Rider | Location is required to go online (or the demo simulator). A status pill shows accuracy and how fresh the fix is. The job screen shows live distance to the next stop and "You've arrived". Accept, pick-up, on-the-way and delivered taps are stamped with the rider's GPS position; tapping far from the store or drop-off asks the rider to confirm. |
+| Business owner | Set the pickup pin from the phone's GPS while standing at the store. Order tickets show how far away the assigned rider is. |
+| Admin | Riders list shows each rider's last GPS fix and flags riders who are online but haven't sent a location in 2 minutes. Order timelines show where each step was tapped and flag pick-ups or deliveries more than 300 m (plus GPS error) from where they should be. |
+
+GPS stamps are evidence for disputes, not proof: phones can be wrong by tens of metres indoors, and location can be faked on a rooted phone. Use the flags to decide what to look into, not to penalise riders automatically.
+
 ## Money and pricing
 
 All amounts are stored as integer centavos. Prices are always read from the database when an order is placed; the client's prices are ignored.
@@ -74,7 +87,7 @@ server/
 public/
   index.html   landing page linking the three apps
   customer/ merchant/ rider/ admin/   app shells
-  assets/js/   core.js (shared helpers), map.js (Leaflet), one file per app
+  assets/js/   core.js (shared helpers), geo.js (device GPS), map.js (Leaflet), one file per app
   assets/css/app.css
 test/api.test.js
 ```

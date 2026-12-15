@@ -1,8 +1,32 @@
 import {
   createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
-  isActive, time, ago, dateTime, authScreen, cap, plural,
+  isActive, time, ago, dateTime, authScreen, cap, plural, parseDate,
 } from './core.js';
 import { createMap } from './map.js';
+import { distanceKm, formatDistance } from './geo.js';
+
+// Where each rider step should physically happen.
+const STEP_PLACE = { accepted: null, picked_up: 'store', in_transit: null, delivered: 'drop-off' };
+
+// Compare a GPS-stamped event with where it should have happened.
+function geoCheck(o, e) {
+  if (e.lat == null) return null;
+  const place = STEP_PLACE[e.status];
+  if (!place) return { far: false, text: `📍 GPS recorded (±${Math.round(e.accuracy ?? 0)} m)` };
+  const [lat, lng] = place === 'store' ? [o.merchant_lat, o.merchant_lng] : [o.lat, o.lng];
+  const km = distanceKm(e.lat, e.lng, lat, lng);
+  const far = km * 1000 > 300 + (e.accuracy || 0);
+  return { far, text: `${far ? '⚠️' : '✓'} ${formatDistance(km)} from ${place} (GPS ±${Math.round(e.accuracy ?? 0)} m)` };
+}
+const hasGpsWarning = (o) => o.events.some((e) => geoCheck(o, e)?.far);
+const noDeliveryGps = (o) => o.status === 'delivered' && !o.events.some((e) => e.status === 'delivered' && e.lat != null);
+
+function freshness(u) {
+  if (!u.last_seen) return { stale: true, text: 'Never shared' };
+  const sec = (Date.now() - parseDate(u.last_seen).getTime()) / 1000;
+  const stale = u.online && sec > 120;
+  return { stale, text: `${ago(u.last_seen)}${u.accuracy != null ? ` · ±${Math.round(u.accuracy)} m` : ''}` };
+}
 
 const session = createSession('admin');
 const api = createApi(session, () => logout());
@@ -184,7 +208,7 @@ async function viewOrders() {
         h('td', o.customer_name),
         h('td', o.rider_name || h('span.faint', 'Unassigned')),
         h('td.num', money(o.total), h('div.faint', o.payment_method === 'cod' ? 'COD' : 'E-wallet')),
-        h('td', badge(o.status))))))),
+        h('td', badge(o.status), (hasGpsWarning(o) || noDeliveryGps(o)) && h('div.geo-flag.far', { title: 'Check the GPS stamps on this order' }, '⚠️ GPS check'))))))),
     !orders.length && h('div.empty', 'No orders match this filter.'),
   ];
 }
@@ -223,8 +247,15 @@ async function openOrder(id) {
         },
       }, 'Assign'))),
     h('div.stack', h('h4', 'Timeline'),
-      h('div.timeline', o.events.map((e) => h('div.ev', { class: e.status === 'cancelled' ? 'cancel' : '' },
-        h('i'), h('div', e.note), h('span.faint', time(e.created_at)))))),
+      noDeliveryGps(o) && h('div.notice.warn', '⚠️ No GPS was recorded when this order was marked delivered.'),
+      h('div.timeline', o.events.map((e) => {
+        const g = geoCheck(o, e);
+        return h('div.ev', { class: e.status === 'cancelled' ? 'cancel' : '' },
+          h('i'),
+          h('div', e.note, g && h('div.geo-flag', { class: g.far ? 'far' : 'ok' },
+            e.lat != null ? h('a', { href: `https://www.google.com/maps?q=${e.lat},${e.lng}`, target: '_blank', rel: 'noopener', style: { color: 'inherit' } }, g.text) : g.text)),
+          h('span.faint', time(e.created_at)));
+      }))),
     isActive(o.status) && h('button.btn.danger', {
       onclick: async (e) => {
         const reason = prompt('Reason for cancelling (shown to the customer):', 'Store unable to fulfil order');
@@ -289,7 +320,7 @@ async function viewCustomers() {
 
 function userTable(users, isRider) {
   return h('div.table-wrap', h('table',
-    h('thead', h('tr', (isRider ? ['Rider', 'Contact', 'Vehicle', 'Status', 'Trips', 'Rating', ''] : ['Customer', 'Contact', 'Joined', 'Orders', 'Status', '']).map((t) => h('th', t)))),
+    h('thead', h('tr', (isRider ? ['Rider', 'Contact', 'Vehicle', 'Status', 'Last GPS', 'Trips', 'Rating', ''] : ['Customer', 'Contact', 'Joined', 'Orders', 'Status', '']).map((t) => h('th', t)))),
     h('tbody', users.map((u) => h('tr',
       h('td', h('b', u.name)),
       h('td', h('div', u.email), h('div.faint', u.phone)),
@@ -298,6 +329,11 @@ function userTable(users, isRider) {
         ? h('td', u.status === 'suspended' ? h('span.badge.tone-red', 'Suspended')
           : h('span.row', h('span.dot', { class: u.online ? 'on' : '' }), u.active_jobs ? 'On delivery' : u.online ? 'Online' : 'Offline'))
         : h('td.num', u.order_count),
+      isRider && (() => {
+        const f = freshness(u);
+        return h('td', h('div', { class: f.stale ? 'geo-flag far' : '' }, f.stale && u.online ? `⚠️ ${f.text}` : f.text),
+          u.last_seen && u.lat != null && h('a.faint', { href: `https://www.google.com/maps?q=${u.lat},${u.lng}`, target: '_blank', rel: 'noopener' }, 'View on map'));
+      })(),
       isRider ? h('td.num', u.order_count) : h('td', u.status === 'suspended' ? h('span.badge.tone-red', 'Suspended') : h('span.badge.tone-green', 'Active')),
       isRider && h('td', u.rating ? `${u.rating}★` : '—'),
       h('td.right', u.status === 'suspended'

@@ -87,7 +87,7 @@ function createApp(db) {
       WHERE o.id = ?`).get(id);
     if (!o) return null;
     o.items = db.prepare('SELECT product_id, name, price, qty FROM order_items WHERE order_id = ?').all(id);
-    o.events = db.prepare('SELECT status, note, created_at FROM order_events WHERE order_id = ? ORDER BY id').all(id);
+    o.events = db.prepare('SELECT status, note, lat, lng, accuracy, created_at FROM order_events WHERE order_id = ? ORDER BY id').all(id);
     return { ...o };
   }
 
@@ -109,9 +109,22 @@ function createApp(db) {
     return false;
   }
 
-  function addEvent(orderId, status, note, actorId) {
-    db.prepare('INSERT INTO order_events (order_id, status, note, actor_id) VALUES (?, ?, ?, ?)')
-      .run(orderId, status, note || STATUS_LABEL[status] || status, actorId ?? null);
+  function addEvent(orderId, status, note, actorId, fix) {
+    db.prepare('INSERT INTO order_events (order_id, status, note, actor_id, lat, lng, accuracy) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(orderId, status, note || STATUS_LABEL[status] || status, actorId ?? null, fix?.lat ?? null, fix?.lng ?? null, fix?.accuracy ?? null);
+  }
+
+  // Optional GPS fix sent with a rider action. Bad or missing values are ignored rather than blocking the rider.
+  function readFix(b) {
+    const lat = Number(b?.lat);
+    const lng = Number(b?.lng);
+    if (b?.lat == null || b?.lng == null || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    const acc = Number(b.accuracy);
+    return { lat, lng, accuracy: Number.isFinite(acc) && acc >= 0 ? Math.min(acc, 100000) : null };
+  }
+  function saveRiderFix(riderId, fix) {
+    if (fix) db.prepare(`UPDATE riders SET lat = ?, lng = ?, accuracy = ?, last_seen = datetime('now') WHERE user_id = ?`)
+      .run(fix.lat, fix.lng, fix.accuracy, riderId);
   }
 
   function broadcastOrder(id, { previousRiderId } = {}) {
@@ -358,10 +371,16 @@ function createApp(db) {
 
   api.post('/rider/location', requireRole('rider'), h((req) => {
     const [lat, lng] = coords(req.body?.lat, req.body?.lng);
-    db.prepare('UPDATE riders SET lat = ?, lng = ?, last_seen = datetime(\'now\') WHERE user_id = ?').run(lat, lng, req.user.id);
-    const active = db.prepare(`SELECT id, customer_id FROM orders WHERE rider_id = ? AND status IN ('accepted','picked_up','in_transit')`).all(req.user.id);
-    const payload = { rider_id: req.user.id, lat, lng };
-    for (const o of active) events.toUsers([o.customer_id], 'rider_location', { ...payload, order_id: o.id });
+    const accuracy = readFix(req.body)?.accuracy ?? null;
+    saveRiderFix(req.user.id, { lat, lng, accuracy });
+    const active = db.prepare(`SELECT o.id, o.customer_id, o.status, m.owner_id FROM orders o JOIN merchants m ON m.id = o.merchant_id
+      WHERE o.rider_id = ? AND o.status IN ('accepted','picked_up','in_transit')`).all(req.user.id);
+    const payload = { rider_id: req.user.id, lat, lng, accuracy };
+    for (const o of active) {
+      events.toUsers([o.customer_id], 'rider_location', { ...payload, order_id: o.id });
+      // The store only needs to see the rider while they're on the way to collect.
+      if (o.owner_id && o.status === 'accepted') events.toUsers([o.owner_id], 'rider_location', { ...payload, order_id: o.id });
+    }
     events.toRole('admin', 'rider_location', payload);
     return { ok: true };
   }));
@@ -380,7 +399,11 @@ function createApp(db) {
       // Conditional update makes acceptance atomic: two riders can't grab the same job.
       const r = db.prepare(`UPDATE orders SET rider_id = ?, status = 'accepted', updated_at = datetime('now')
         WHERE id = ? AND status = 'placed' AND rider_id IS NULL`).run(req.user.id, req.params.id);
-      if (r.changes === 1) addEvent(Number(req.params.id), 'accepted', `${req.user.name} accepted the order`, req.user.id);
+      if (r.changes === 1) {
+        const fix = readFix(req.body);
+        saveRiderFix(req.user.id, fix);
+        addEvent(Number(req.params.id), 'accepted', `${req.user.name} accepted the order`, req.user.id, fix);
+      }
       return r.changes === 1;
     });
     if (!ok) fail(409, 'Sorry, this job was just taken by another rider');
@@ -400,7 +423,9 @@ function createApp(db) {
     tx(() => {
       db.prepare(`UPDATE orders SET status = ?, updated_at = datetime('now')
         ${next === 'delivered' ? ", delivered_at = datetime('now')" : ''} WHERE id = ?`).run(next, o.id);
-      addEvent(o.id, next, null, req.user.id);
+      const fix = readFix(req.body);
+      saveRiderFix(req.user.id, fix);
+      addEvent(o.id, next, null, req.user.id, fix);
     });
     broadcastOrder(o.id);
     return loadOrder(o.id);
@@ -449,7 +474,7 @@ function createApp(db) {
 
   admin.get('/users', h((req) => {
     const role = ['customer', 'rider', 'admin', 'merchant'].includes(req.query.role) ? req.query.role : null;
-    const rows = db.prepare(`SELECT u.*, r.vehicle, r.plate, r.online, r.lat, r.lng, r.last_seen,
+    const rows = db.prepare(`SELECT u.*, r.vehicle, r.plate, r.online, r.lat, r.lng, r.accuracy, r.last_seen,
         (SELECT id FROM merchants WHERE owner_id = u.id LIMIT 1) AS store_id,
         (SELECT name FROM merchants WHERE owner_id = u.id LIMIT 1) AS store_name,
         (SELECT category || ' · ' || address FROM merchants WHERE owner_id = u.id LIMIT 1) AS store_info,
@@ -604,6 +629,7 @@ function createApp(db) {
     if (b.active !== undefined) f.active = b.active ? 1 : 0;
     if (b.prep_minutes !== undefined) f.prep_minutes = num(b.prep_minutes, 'Prep time', { min: 0, max: 180, int: true });
     if (b.emoji !== undefined) f.emoji = str(b.emoji, 'Icon', { max: 8 });
+    if (b.lat !== undefined || b.lng !== undefined) [f.lat, f.lng] = coords(b.lat, b.lng);
     const keys = Object.keys(f);
     if (!keys.length) fail(400, 'Nothing to update');
     db.prepare(`UPDATE merchants SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k]), m.id);
