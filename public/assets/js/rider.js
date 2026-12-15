@@ -28,7 +28,7 @@ let lastSent = 0;
 const NEXT_ACTION = {
   accepted: { label: 'I’ve picked up the order', hint: 'Confirm once the store hands you the items.' },
   picked_up: { label: 'Start delivery', hint: 'Head to the customer’s pin.' },
-  in_transit: { label: 'Mark as delivered', hint: 'Hand over the order and collect payment if COD.' },
+  in_transit: { label: 'Mark as delivered', hint: 'Hand over the prepaid order. Do not collect cash.' },
 };
 
 // ---------- boot ----------

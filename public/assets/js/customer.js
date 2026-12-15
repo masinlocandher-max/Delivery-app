@@ -337,7 +337,7 @@ function viewSpecial(){
   field('Store or pickup name',h('input',{name:'pickup_name',required:true,minlength:2,maxlength:100,value:d.pickup_name||'',placeholder:'Name of store, seller or pickup point'})),
   field('Pickup address',h('input',{name:'pickup_address',required:true,minlength:5,maxlength:200,value:d.pickup_address||'',placeholder:'Street, barangay or nearby landmark'})),
   field('Delivery address',h('input',{name:'dropoff_address',required:true,minlength:5,maxlength:200,value:d.dropoff_address||'',placeholder:'Where should we deliver?'})),
-  field('Special instructions',h('textarea',{name:'instructions',required:true,minlength:5,maxlength:1200,rows:5,value:d.instructions||'',placeholder:'Items, quantity, size, preferred brand, pickup instructions, and substitutions you will accept.'})),
+  field('Special instructions',h('textarea',{name:'instructions',required:true,minlength:5,maxlength:1200,rows:5,placeholder:'Items, quantity, size, preferred brand, pickup instructions, and substitutions you will accept.'},d.instructions||'')),
   budgetField,
   h('label.choice',h('input',{type:'checkbox',name:'confirm_allowed',required:true,checked:d.confirm_allowed==='on'}),h('span','I confirm this request is for permitted goods or errands. No restricted, illegal, hazardous or prescription items.')),
   h('p.faint','No payment now. We will review your request and send a quote. Approve and pay online before dispatch. No COD or rider cash advances.'),

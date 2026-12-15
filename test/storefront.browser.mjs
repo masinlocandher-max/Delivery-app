@@ -14,7 +14,7 @@ try{
   let ready=false;
   for(let i=0;i<80;i++){try{const r=await fetch(base+'/api/catalog/merchants');if(r.ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,250));}
   assert.ok(ready,'Server starts');
-  browser=await chromium.launch({headless:true});
+  browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH||undefined});
   for(const [name,viewport] of [['mobile',{width:390,height:844}],['desktop',{width:1440,height:900}]]){
     const context=await browser.newContext({viewport});
     const page=await context.newPage();
@@ -27,6 +27,18 @@ try{
     assert.equal(await page.locator('a[href="/merchant/"],a[href="/rider/"],a[href="/admin/"]').count(),0);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'No horizontal overflow');
     await page.screenshot({path:'test-results/'+name+'-home.png',fullPage:true});
+    await page.getByRole('button',{name:'Make a request →'}).click();
+    await page.getByLabel('Store or pickup name').fill('Unlisted test store');
+    await page.getByLabel('Pickup address').fill('Test pickup address');
+    await page.getByLabel('Delivery address').fill('Test delivery address');
+    await page.getByLabel('Special instructions').fill('Collect a permitted parcel');
+    await page.getByLabel('Request type').selectOption('pickup');
+    await page.locator('input[name=confirm_allowed]').check();
+    await page.screenshot({path:'test-results/'+name+'-special-request.png',fullPage:true});
+    await page.getByRole('button',{name:'Sign up to submit request'}).click();
+    await page.getByRole('button',{name:'Continue browsing'}).click();
+    assert.equal(await page.getByLabel('Special instructions').inputValue(),'Collect a permitted parcel');
+    await page.getByRole('button',{name:'← Home'}).click();
     await page.locator('.shop-product .btn').first().click();
     await page.locator('.cart-bar').waitFor();
     await page.locator('#tabbar button').filter({hasText:'Cart'}).click();
