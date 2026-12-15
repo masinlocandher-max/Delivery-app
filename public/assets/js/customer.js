@@ -22,6 +22,7 @@ const state = {
   location: loadLocation(),
   here: null,         // live GPS fix { lat, lng, accuracy }
   gpsError: null,
+  query:'', products:[], catalogError:null, authReturn:null, searchSequence:0,
 };
 let stopEvents = null;
 let trackMap = null;
@@ -43,16 +44,16 @@ const initials = (name = '') => name.split(' ').map((p) => p[0]).slice(0, 2).joi
 
 // ---------- boot ----------
 async function start() {
-  if (!session.token) return showAuth();
+  if (!session.token) return startGuest();
   try {
     state.me = await api('/me');
     if (state.me.role !== 'customer') throw new Error('wrong role');
-    if (state.me.status === 'suspended') throw Object.assign(new Error('This account is suspended. Please contact Hatid support.'), { show: true });
+    if (state.me.status === 'suspended') throw Object.assign(new Error('This account is suspended. Please contact Pahaliw support.'), { show: true });
   } catch (e) {
     if (e.show) setNotice(e.message);
     stopEvents?.();
     session.clear();
-    return showAuth();
+    return startGuest();
   }
   stopEvents?.();
   stopEvents = connectEvents(session, {
@@ -62,8 +63,9 @@ async function start() {
   });
   // Only ask the browser for location without a tap if the user already allowed it.
   if (await permissionState() === 'granted') locate({ quiet: true });
-  const [merchants, orders] = await Promise.all([api('/merchants'), api('/orders')]);
-  state.merchants = merchants;
+  await loadCatalog();
+  const orders=await api('/orders');
+  state.orders.clear();
   for (const o of orders) state.orders.set(o.id, o);
   const ref=new URLSearchParams(location.search).get('checkout');
   if(ref){
@@ -74,17 +76,34 @@ async function start() {
       toast(result.status==='expired'?'Checkout expired. You can try again.':'Payment pending. Check your account to resume.','red');
     }catch(e){toast(e.message,'red');}
   }
-  const active = orders.find((o) => isActive(o.status));
-  if (active) go('track', { orderId: active.id });
-  else go('home');
+  const destination=state.authReturn;state.authReturn=null;
+  if(destination==='checkout' && state.cart)return go('checkout');
+  if(destination==='orders'||destination==='account')return go(destination);
+  go('home');
 }
 
-function showAuth() {
-  mount(root, authScreen({
-    app: 'customer', api, session, onReady: start,
-    title: 'Order from our local stores',
-    tagline: 'Shop local in Masinloc, pay online, and track your delivery.',
+async function loadCatalog(){
+  state.catalogError=null;
+  try{
+    const [stores,products]=await Promise.all([api('/catalog/merchants'),api('/catalog/products')]);
+    state.merchants=stores;state.products=products;
+  }catch(e){state.catalogError=e.message;state.merchants=[];state.products=[];}
+}
+async function startGuest(){
+  stopEvents?.();state.me=null;state.orders.clear();
+  await loadCatalog();go(state.cart&&state.authReturn==='checkout'?'cart':'home');
+}
+function showAuth(destination='account',mode='login'){
+  state.authReturn=destination;
+  mount(root,authScreen({
+    app:'customer',api,session,onReady:()=>start().catch(showBootError),
+    initialMode:mode,onBack:()=>go(destination==='checkout'?'cart':'home'),
+    title:destination==='checkout'?'Sign up or log in to checkout':'Welcome to PAHALIW',
+    tagline:'Shop local, pay online and track your deliveries. Your cart stays with you.',
   }));
+}
+function showBootError(e){
+  mount(root,h('main.page',h('h1','Unable to load PAHALIW'),h('p.muted',e.message),h('button.btn.primary',{onclick:()=>start().catch(showBootError)},'Try again')));
 }
 
 async function resumePayment(){
@@ -101,13 +120,15 @@ async function resumePayment(){
 function logout() {
   stopEvents?.();
   session.clear();
-  state.orders.clear();
-  showAuth();
+  state.orders.clear();state.me=null;state.authReturn=null;state.location=null;state.here=null;
+  localStorage.removeItem('hatid.location');
+  go('home');
 }
 
 function go(view, params = {}) {
+  if(view==='checkout'&&!state.me){go('cart');return;}
   Object.assign(state, params, { view });
-  if (['home', 'orders', 'account'].includes(view)) state.tab = view;
+  if (['home','search','cart','orders','account'].includes(view)) state.tab = view;
   trackMap = null;
   render();
   window.scrollTo(0, 0);
@@ -142,7 +163,9 @@ function onRiderLocation(p) {
 
 // ---------- layout ----------
 function shell(...content) {
-  return h('div.phone', ...content, tabbar());
+  return h('div.phone.customer-shell',
+    h('div.desktop-navigation',serviceBrand(),searchForm('desktop-search'),h('div.row',h('button.btn',{onclick:()=>go('cart')},'Cart'+(cartCount()?' ('+cartCount()+')':'')),state.me?h('button.btn',{onclick:()=>go('account')},'Account'):h('button.btn',{onclick:()=>showAuth('account')},'Log in'),!state.me&&h('button.btn.primary',{onclick:()=>showAuth('account','register')},'Sign up'))),
+    ...content,h('footer.customer-footer',h('a.service-return',{href:'https://www.masinloc-zambales.com/connect.html'},'A Masinloc Connect service'),poweredBy()),tabbar());
 }
 
 function tabbar() {
@@ -150,26 +173,28 @@ function tabbar() {
   const tab = (id, ico, label, pip) => h('button', {
     class: state.tab === id ? 'active' : '',
     onclick: () => go(id),
-  }, h('span.ico', ico), label, pip && h('span.pip'));
+  }, uiIcon(ico), label, pip && h('span.pip'));
   return h('nav.tabbar', { id: 'tabbar' },
-    tab('home', '🏠', 'Home'),
-    tab('orders', '🧾', 'Orders', activeCount > 0),
-    tab('account', '👤', 'Account'));
+    tab('home','home','Home'),
+    tab('search','search','Search'),
+    tab('cart','cart','Cart',cartCount()>0),
+    tab('orders','orders','Orders',activeCount>0),
+    tab('account','account','Account'));
 }
 function renderTabbar() {
   document.getElementById('tabbar')?.replaceWith(tabbar());
 }
 
 function cartBar() {
-  if (!cartCount() || ['checkout', 'track'].includes(state.view)) return null;
+  if (!cartCount() || ['cart','checkout', 'track'].includes(state.view)) return null;
   return h('div.cart-bar',
-    h('button.btn.primary', { onclick: () => go('checkout') },
+    h('button.btn.primary', { onclick: () => go('cart') },
       h('span', `${cartCount()} item${cartCount() > 1 ? 's' : ''} · ${state.cart.merchant_name}`),
       h('span', `View cart · ${money(cartTotal())}`)));
 }
 
 function render() {
-  const views = { home: viewHome, store: viewStore, checkout: viewCheckout, track: viewTrack, orders: viewOrders, account: viewAccount };
+  const views = { home:viewHome,search:viewSearch,cart:viewCart,store:viewStore,checkout:viewCheckout,track:viewTrack,orders:viewOrders,account:viewAccount };
   mount(root, shell(views[state.view](), cartBar()));
   if (state.view === 'track') initTrackMap();
 }
@@ -208,57 +233,94 @@ function locationBar() {
     h('span.link', 'Use GPS'));
 }
 
-function viewHome() {
-  const cats = ['All', ...new Set(state.merchants.map((m) => m.category))];
-  const list = state.merchants
-    .filter((m) => state.category === 'All' || m.category === state.category)
-    .map((m) => ({ ...m, km: storeDistance(m) }))
-    .sort((a, b) => (a.km ?? 0) - (b.km ?? 0));
-  const active = [...state.orders.values()].find((o) => isActive(o.status));
-  return [
-    h('header.topbar',
-      serviceBrand(),
-      h('span.faint', `Hi, ${state.me.name.split(' ')[0]}`)),
-    h('div.page',
-      active && h('button.card.row', { style: { cursor: 'pointer', textAlign: 'left', width: '100%' }, onclick: () => go('track', { orderId: active.id }) },
-        h('span.dot.live'), h('div.grow', h('b', STATUS[active.status].label), h('div.faint', `${active.merchant_name} · ${active.code}`)), h('span', '→')),
-      h('section.hero',
-        h('h1', 'What do you need today?'),
-        h('p', 'Food, groceries, medicine — from stores near you, tracked live to your door.')),
-      locationBar(),
-      h('div.chips', cats.map((c) => h('button.chip', { class: c === state.category ? 'active' : '', onclick: () => { state.category = c; render(); } }, c))),
-      h('div.section-title', `${list.length} store${list.length === 1 ? '' : 's'} open now${origin() ? ' · nearest first' : ''}`),
-      h('div.stack', list.map((m) => h('button.store', { onclick: () => openStore(m.id) },
-        h('div.store-icon', m.emoji),
-        h('div.grow',
-          h('h3', m.name),
-          h('p.faint', `${m.category} · ${m.address}`),
-          h('p.faint', m.km != null
-            ? `${formatDistance(m.km)} away · arrives in ~${m.prep_minutes + Math.ceil(m.km * 4) + 5} min`
-            : `Ready in ~${m.prep_minutes} min`)),
-        h('span.faint', '→')))),
-      !list.length && h('div.empty', h('div.big', '🏪'), 'No stores in this category yet.')),
-  ];
+function uiIcon(name){
+  const shapes={home:'<path d="m3 10 9-7 9 7v10h-6v-6H9v6H3z"/>',search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',cart:'<path d="M2 3h3l3 13h11l3-10H6"/><circle cx="9" cy="21" r="1"/><circle cx="19" cy="21" r="1"/>',orders:'<path d="M5 3h14v18l-3-2-4 2-4-2-3 2zM9 8h6M9 12h6"/>',account:'<circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/>',bag:'<path d="M5 7h14l2 14H3zM8 7V5a4 4 0 0 1 8 0v2"/>',food:'<path d="M5 3v8m3-8v8m3-8v8M5 8h6M8 11v10M18 3v18m0-18c-3 3-3 7 0 9"/>',drink:'<path d="M5 8h14l-2 13H7zM12 8l3-5h4"/>',health:'<path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6z"/>',grid:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',store:'<path d="M3 9l2-6h14l2 6M3 9v3a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0V9H3m2 6v6h14v-6"/>'};
+  return h('span.ui-icon',{'aria-hidden':'true',html:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+(shapes[name]||shapes.bag)+'</svg>'});
 }
-
-async function openStore(id) {
-  const m = await busy(null, () => api(`/merchants/${id}`));
-  if (m) go('store', { store: m });
+function searchForm(cls=''){
+  const input=h('input',{type:'search',name:'q',placeholder:'Search food, groceries, essentials…',value:state.query,'aria-label':'Search stores and products'});
+  return h('form.shop-search',{class:cls,onsubmit:e=>{e.preventDefault();runSearch(input.value);}},uiIcon('search'),input,h('button.link',{type:'submit'},'Search'));
+}
+async function runSearch(q){
+  state.query=q.trim();const seq=++state.searchSequence;
+  go('search',{searchResults:null,searchError:null});
+  try{const results=await api('/catalog/products?q='+encodeURIComponent(state.query));if(seq!==state.searchSequence)return;state.searchResults=results;}
+  catch(e){if(seq!==state.searchSequence)return;state.searchError=e.message;}
+  if(state.view==='search')render();
+}
+function categoryIcon(name){
+  const n=name.toLowerCase();
+  return /food|meal|filipino|restaurant|bakery/.test(n)?'food':/drink|coffee|beverage/.test(n)?'drink':/health|pharma/.test(n)?'health':/grocery|grocer/.test(n)?'cart':name==='All'?'grid':'bag';
+}
+function storeCard(m){
+  const km=storeDistance(m);
+  return h('button.shop-store',{onclick:()=>openStore(m.id)},
+    h('div.store-visual',uiIcon('store')),
+    h('div.shop-store-copy',h('h3',m.name),h('p.faint',m.category),
+      h('p.faint',km!=null?formatDistance(km)+' away':'Prep ~'+m.prep_minutes+' min'),h('span.badge.tone-green','Open')));
+}
+function productCard(p){
+  return h('article.shop-product',
+    h('button.product-visual',{onclick:()=>openStore(p.merchant_id),'aria-label':'View '+p.name},uiIcon(categoryIcon(p.category||''))),
+    h('div.shop-product-copy',h('h3',p.name),h('p.faint',p.merchant_name||''),h('div.row.between',h('b',money(p.price)),h('button.btn.primary.small',{onclick:()=>addFromCatalog(p),'aria-label':'Add '+p.name},'+ Add'))));
+}
+async function addFromCatalog(p){
+  const m=await busy(null,()=>api('/catalog/merchants/'+p.merchant_id));
+  if(!m)return;
+  const item=m.products.find(x=>x.id===p.id);if(!item)return toast('This item is no longer available','red');
+  const n=state.cart?.merchant_id===m.id?(state.cart.items[item.id]?.qty||0):0;
+  if(changeQuantity(m,item,n+1))toast('Added to cart','green');
+}
+function viewHome(){
+  const cats=['All',...new Set(state.merchants.map(m=>m.category))];
+  const list=state.merchants.filter(m=>state.category==='All'||m.category===state.category).sort((a,b)=>(storeDistance(a)??0)-(storeDistance(b)??0));
+  const products=state.products.filter(p=>state.category==='All'||p.category===state.category);
+  const active=[...state.orders.values()].find(o=>isActive(o.status));
+  return [
+    h('header.topbar.customer-mobile-head',serviceBrand(),state.me?h('button.icon-btn',{onclick:()=>go('account'),'aria-label':'Account'},uiIcon('account')):h('button.link',{onclick:()=>showAuth('account')},'Log in')),
+    h('main.page.shopping-page',
+      h('div.mobile-search',searchForm()),
+      active&&h('button.card.row',{onclick:()=>go('track',{orderId:active.id})},h('span.dot.live'),h('div.grow',h('b',STATUS[active.status].label),h('p.faint',active.merchant_name))),
+      h('section.hero.shop-hero',h('div.hero-copy',h('span.hero-kicker','SHOP • ORDER • DELIVER'),h('h1','Everything you need, delivered to you.'),h('p','Food, groceries and daily essentials from our local stores.')),h('div.hero-art',uiIcon('bag')),h('div.hero-rule')),
+      h('div.shop-assurance',h('span','Shop local'),h('span','Secure online payment'),h('span','No COD')),
+      locationBar(),
+      h('section.shop-section',h('h2','Categories'),h('div.shop-categories',cats.map(c=>h('button.category-card',{class:c===state.category?'active':'','aria-pressed':String(c===state.category),onclick:()=>{state.category=c;render();}},h('span.category-icon',uiIcon(categoryIcon(c))),h('span',c))))),
+      state.catalogError?h('div.notice.bad',{role:'alert'},'Catalog unavailable. ',h('button.link',{onclick:async()=>{await loadCatalog();render();}},'Retry')):null,
+      h('section.shop-section',h('div.row.between',h('h2','Local stores'),h('span.faint',list.length+' open')),h('div.shop-store-grid',list.map(storeCard)),!list.length&&!state.catalogError&&h('div.empty','No participating stores are available yet.')),
+      h('section.shop-section',h('h2','Shop products'),h('div.shop-product-grid',products.map(productCard)),!products.length&&!state.catalogError&&h('div.empty','Products will appear when participating stores publish their menus.'))
+    )];
+}
+function viewSearch(){
+  const stores=state.merchants.filter(m=>!state.query||(m.name+' '+m.category).toLowerCase().includes(state.query.toLowerCase()));
+  return [h('header.topbar',h('h2','Search')),h('main.page.shopping-page',searchForm(),h('section.shop-section',h('h2','Stores'),h('div.shop-store-grid',stores.map(storeCard)),!stores.length&&h('p.faint','No matching stores.')),h('section.shop-section',h('h2','Products'),state.searchError?h('p.notice.bad',state.searchError):state.searchResults===null?h('p.faint','Searching…'):h('div.shop-product-grid',(state.searchResults||state.products).map(productCard)),state.searchResults?.length===0&&h('p.faint','No matching products.')))];
+}
+async function openStore(id){
+  const m=await busy(null,()=>api('/catalog/merchants/'+id));
+  if(m)go('store',{store:m});
+}
+function changeQuantity(m,product,qty){
+  if(state.cart&&state.cart.merchant_id!==m.id){
+    if(!confirm('Your cart has items from '+state.cart.merchant_name+'. Start a new cart from '+m.name+'?'))return false;
+    state.cart=null;
+  }
+  state.cart||={merchant_id:m.id,merchant_name:m.name,items:{}};
+  if(qty<=0)delete state.cart.items[product.id];
+  else state.cart.items[product.id]={id:product.id,name:product.name,price:product.price,qty:Math.min(qty,50)};
+  saveCart();render();return true;
+}
+function viewCart(){
+  const c=state.cart;
+  if(!c)return [h('header.topbar',h('h2','My cart')),h('main.page',h('div.empty',uiIcon('cart'),h('p','Your cart is empty.'),h('button.btn.primary',{onclick:()=>go('home')},'Browse stores')))];
+  return [h('header.topbar',h('h2','My cart')),h('main.page.cart-layout',
+    h('section.card.stack',h('h2',c.merchant_name),h('p.faint','One store per order'),Object.values(c.items).map(i=>h('div.cart-item',h('div.product-placeholder',uiIcon('bag')),h('div.grow',h('h3',i.name),h('p.faint',money(i.price)+' each')),h('div.qty',h('button',{'aria-label':'Remove one',onclick:()=>changeQuantity({id:c.merchant_id,name:c.merchant_name},i,i.qty-1)},'−'),h('span',i.qty),h('button',{'aria-label':'Add one',onclick:()=>changeQuantity({id:c.merchant_id,name:c.merchant_name},i,i.qty+1)},'+')),h('b',money(i.price*i.qty))))),
+    h('section.card.stack',h('h2','Order summary'),h('div.summary-line',h('span','Subtotal'),h('b',money(cartTotal()))),h('div.summary-line',h('span','Delivery fee'),h('span','Calculated at checkout')),h('p.faint','Prepaid online payment only. No COD.'),
+    state.me?h('button.btn.primary.block',{onclick:()=>go('checkout')},'Proceed to checkout'):h('div.stack',h('div.notice.auth-gate',uiIcon('account'),h('div',h('b','Sign up or log in to checkout'),h('p','Your cart will be saved.'))),h('button.btn.primary.block',{onclick:()=>showAuth('checkout','register')},'Create account'),h('button.btn.block',{onclick:()=>showAuth('checkout')},'Log in')),
+    h('button.link',{onclick:()=>go('home')},'Continue shopping'))
+  )];
 }
 
 // ---------- store ----------
-function setQty(product, qty) {
-  const m = state.store;
-  if (state.cart && state.cart.merchant_id !== m.id) {
-    if (!confirm(`Your cart has items from ${state.cart.merchant_name}. Start a new cart from ${m.name}?`)) return;
-    state.cart = null;
-  }
-  state.cart ||= { merchant_id: m.id, merchant_name: m.name, items: {} };
-  if (qty <= 0) delete state.cart.items[product.id];
-  else state.cart.items[product.id] = { id: product.id, name: product.name, price: product.price, qty };
-  saveCart();
-  render();
-}
+function setQty(product,qty){return changeQuantity(state.store,product,qty);}
 
 function viewStore() {
   const m = state.store;
@@ -284,13 +346,16 @@ function viewStore() {
 
 // ---------- checkout ----------
 function viewCheckout() {
+  if(!state.me)return viewCart();
   if (!state.cart) return [h('header.topbar', h('button.back-btn', { onclick: () => go('home') }, '← Back')),
     h('div.page', h('div.empty', h('div.big', '🛒'), 'Your cart is empty.'))];
 
   // Start the pin at live GPS if we have it, else the saved address, else the city centre.
+  const storePin=state.merchants.find(x=>x.id===state.cart.merchant_id);
+  let pinConfirmed=Boolean(state.here||state.location);
   const loc = state.here
     ? { lat: state.here.lat, lng: state.here.lng, address: state.location?.address || '' }
-    : { ...(state.location || { lat: 14.5580, lng: 121.0210, address: '' }) };
+    : { ...(state.location || { lat: storePin?.lat ?? 15.54, lng: storePin?.lng ?? 119.95, address: '' }) };
   const pinNote = h('p.faint', state.here
     ? `Pin set from your GPS (accurate to about ${formatDistance(state.here.accuracy / 1000)}). Tap the map to adjust.`
     : 'Tap the map to move your pin to the exact drop-off point.');
@@ -310,16 +375,17 @@ function viewCheckout() {
       h('div.summary-line.total', h('span', 'Total'), h('span.num', money(sub + (quote?.delivery_fee || 0)))),
       quote && h('p.faint', `Estimated arrival in about ${quote.eta_minutes} minutes`),
       error && h('p', { style: { color: 'var(--red)', fontSize: '14px' } }, error));
-    placeBtn.disabled = !quote || !quote.serviceable;
+    placeBtn.disabled = !pinConfirmed || !quote || !quote.serviceable;
   };
   const refreshQuote = async () => {
+    quote=null;renderQuote();
     try {
       quote = await api('/quote', { method: 'POST', body: { merchant_id: state.cart.merchant_id, lat: loc.lat, lng: loc.lng } });
       renderQuote(quote.serviceable ? null : `This pin is ${quote.distance_km} km from the store — outside our delivery area.`);
     } catch (e) { renderQuote(e.message); }
   };
   const setLoc = (lat, lng) => {
-    loc.lat = lat; loc.lng = lng;
+    loc.lat = lat; loc.lng = lng; pinConfirmed=true;
     map.setMarker('home', lat, lng, '🏠', 'home');
     refreshQuote();
   };
@@ -356,6 +422,7 @@ function viewCheckout() {
   const form = h('form.page', {
     onsubmit: async (e) => {
       e.preventDefault();
+      if(!pinConfirmed||!quote?.serviceable)return toast('Confirm your delivery pin first','red');
       const fd = new FormData(form);
       await busy(placeBtn, async () => {
         const order = await api('/orders', {
@@ -515,7 +582,7 @@ function rateCard(o) {
 }
 
 async function reorder(o) {
-  const m = await busy(null, () => api(`/merchants/${o.merchant_id}`));
+  const m = await busy(null, () => api(`/catalog/merchants/${o.merchant_id}`));
   if (!m) return;
   const items = {};
   for (const i of o.items) {
@@ -525,11 +592,12 @@ async function reorder(o) {
   if (!Object.keys(items).length) return toast('Those items are no longer available', 'red');
   state.cart = { merchant_id: m.id, merchant_name: m.name, items };
   saveCart();
-  go('checkout');
+  go('cart');
 }
 
 // ---------- orders ----------
 function viewOrders() {
+  if(!state.me)return guestPanel('Orders','Log in to track your orders.','orders');
   const all = [...state.orders.values()].sort((a, b) => b.id - a.id);
   const active = all.filter((o) => isActive(o.status));
   const past = all.filter((o) => !isActive(o.status));
@@ -551,7 +619,9 @@ function viewOrders() {
 }
 
 // ---------- account ----------
+function guestPanel(title,copy,destination){return [h('header.topbar',h('h2',title)),h('main.page',h('div.card.stack',h('h2',copy),h('button.btn.primary.block',{onclick:()=>showAuth(destination,'register')},'Create account'),h('button.btn.block',{onclick:()=>showAuth(destination)},'Log in')))];}
 function viewAccount() {
+  if(!state.me)return guestPanel('Account','Create an account when you are ready to order.','account');
   const me = state.me;
   const delivered = [...state.orders.values()].filter((o) => o.status === 'delivered');
   return [
@@ -569,4 +639,4 @@ function viewAccount() {
   ];
 }
 
-start();
+start().catch(showBootError);
