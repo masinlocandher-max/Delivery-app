@@ -370,3 +370,6 @@ button:focus-visible,a:focus-visible {outline:3px solid var(--blue-bright);outli
  .customer-shell .cart-layout{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);align-items:start}
  .customer-shell form.page{max-width:920px;margin:0 auto;}
 }
+
+@media(min-width:900px){.customer-shell .topbar{position:static}.desktop-navigation .brand{flex:none}.desktop-navigation>.row{flex:none}}
+.customer-shell .cart-item .qty button{min-width:40px;min-height:40px}

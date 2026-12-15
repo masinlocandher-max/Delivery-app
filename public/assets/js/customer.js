@@ -360,6 +360,7 @@ function viewCheckout() {
     ? `Pin set from your GPS (accurate to about ${formatDistance(state.here.accuracy / 1000)}). Tap the map to adjust.`
     : 'Tap the map to move your pin to the exact drop-off point.');
   let quote = null;
+  let quoteSequence=0;
   const mapEl = h('div.map');
   const quoteEl = h('div.stack');
   const addressInput = h('input', { name: 'address', required: true, minlength: 5, placeholder: 'House no., street, building, landmark', value: loc.address || '' });
@@ -378,11 +379,12 @@ function viewCheckout() {
     placeBtn.disabled = !pinConfirmed || !quote || !quote.serviceable;
   };
   const refreshQuote = async () => {
-    quote=null;renderQuote();
+    const seq=++quoteSequence;quote=null;renderQuote();
     try {
-      quote = await api('/quote', { method: 'POST', body: { merchant_id: state.cart.merchant_id, lat: loc.lat, lng: loc.lng } });
-      renderQuote(quote.serviceable ? null : `This pin is ${quote.distance_km} km from the store — outside our delivery area.`);
-    } catch (e) { renderQuote(e.message); }
+      const next=await api('/quote',{method:'POST',body:{merchant_id:state.cart.merchant_id,lat:loc.lat,lng:loc.lng}});
+      if(seq!==quoteSequence)return;
+      quote=next;renderQuote(quote.serviceable?null:'This pin is outside our delivery area.');
+    }catch(e){if(seq===quoteSequence)renderQuote(e.message);}
   };
   const setLoc = (lat, lng) => {
     loc.lat = lat; loc.lng = lng; pinConfirmed=true;
