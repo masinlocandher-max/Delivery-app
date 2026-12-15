@@ -12,6 +12,12 @@ function open() {
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;');
   migrate(db);
   seed(db);
+  if (process.env.NODE_ENV === 'production') {
+    const old=db.prepare("SELECT COUNT(*) AS n FROM orders WHERE status IN ('placed','accepted','picked_up','in_transit') AND id NOT IN (SELECT order_id FROM prepaid_checkouts WHERE order_id IS NOT NULL)").get().n;
+    if(old)throw new Error('Unverified legacy active orders: reconcile before production');
+    const demo = db.prepare("SELECT password_hash FROM users WHERE email LIKE '%@hatid.app'").all();
+    if (demo.some(u => require('./auth').verifyPassword('password123', u.password_hash))) throw new Error('Demo credentials detected; use a clean production database');
+  }
   return db;
 }
 
@@ -105,6 +111,37 @@ function migrate(db) {
     );
   `);
   upgrade(db);
+  db.exec(`CREATE TABLE IF NOT EXISTS prepaid_checkouts (
+    reference TEXT PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES users(id),
+    session_id TEXT UNIQUE, checkout_url TEXT, snapshot TEXT NOT NULL,
+    amount INTEGER NOT NULL, order_id INTEGER UNIQUE REFERENCES orders(id),
+    payment_id TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','paid','expired')), created_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS special_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL CHECK(kind IN ('buy','pickup')), pickup_name TEXT NOT NULL, pickup_address TEXT NOT NULL,
+    dropoff_address TEXT NOT NULL, instructions TEXT NOT NULL, budget INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'requested' CHECK(state IN ('requested','quoted','checkout','paid','declined','cancelled')),
+    purchase_amount INTEGER, delivery_fee INTEGER, rider_earning INTEGER, distance_km REAL,
+    pickup_lat REAL,pickup_lng REAL,dropoff_lat REAL,dropoff_lng REAL, quote_note TEXT, quoted_by INTEGER REFERENCES users(id),
+    quote_expires_at TEXT, checkout_reference TEXT UNIQUE REFERENCES prepaid_checkouts(reference),
+    order_id INTEGER UNIQUE REFERENCES orders(id),pickup_merchant_id INTEGER UNIQUE REFERENCES merchants(id),
+    created_at TEXT NOT NULL DEFAULT(datetime('now')),updated_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_special_customer ON special_requests(customer_id,state);
+  CREATE TABLE IF NOT EXISTS customer_consents(user_id INTEGER NOT NULL REFERENCES users(id),policy_version TEXT NOT NULL,accepted_at TEXT NOT NULL DEFAULT(datetime('now')),PRIMARY KEY(user_id,policy_version));
+  CREATE TABLE IF NOT EXISTS verification_reviews(
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), reviewer_id INTEGER NOT NULL REFERENCES users(id),
+    reference TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS settlement_ledger(
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id), payment_id TEXT NOT NULL UNIQUE,
+    gross INTEGER NOT NULL, merchant_due INTEGER NOT NULL, rider_due INTEGER NOT NULL, platform_gross INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'held' CHECK(state IN ('held','payable','refund_required','reconciled','refunded')),
+    reconciliation_ref TEXT, reconciled_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );`);
+  if(!db.prepare('PRAGMA table_info(prepaid_checkouts)').all().some(c=>c.name==='state')) db.exec("ALTER TABLE prepaid_checkouts ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'");
+
 }
 
 // Bring databases created by earlier versions up to the current schema.
@@ -145,7 +182,16 @@ function seed(db) {
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) insertSetting.run(k, String(v));
 
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
-  if (count > 0 || process.env.SEED === '0') return;
+  if (process.env.NODE_ENV === 'production' && process.env.SEED === '1') throw new Error('Demo seeding forbidden in production');
+  if (count > 0) return;
+  if (process.env.SEED !== '1') {
+    const email = process.env.ADMIN_EMAIL, password = process.env.ADMIN_PASSWORD;
+    if (email || password || process.env.NODE_ENV === 'production') {
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password || password.length < 16 || password.length > 100) throw new Error('Set ADMIN_EMAIL and ADMIN_PASSWORD (16–100 characters) for first startup');
+      db.prepare("INSERT INTO users(role,name,email,password_hash,status) VALUES('admin','Hatid administrator',?,?,'active')").run(email.toLowerCase(),hashPassword(password));
+    }
+    return;
+  }
 
   const addUser = db.prepare(
     'INSERT INTO users (role, name, email, phone, password_hash, status) VALUES (?, ?, ?, ?, ?, ?)'

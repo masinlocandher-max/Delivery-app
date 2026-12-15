@@ -1,5 +1,4 @@
-import {
-  createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
+import { serviceBrand, poweredBy, createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
   isActive, ago, time, authScreen, cap, plural,
 } from './core.js';
 import { createMap } from './map.js';
@@ -61,7 +60,6 @@ function showAuth() {
     app: 'merchant', api, session, onReady: start,
     title: 'Hatid for Business',
     tagline: 'Receive orders, prepare them, and hand off to a rider — all from one screen.',
-    demo: { email: 'store@hatid.app', password: 'password123' },
     extraRegisterFields: () => [
       h('div.section-title', 'Your business'),
       field('Business name', h('input', { name: 'store_name', required: true })),
@@ -82,7 +80,7 @@ function logout() {
 
 function renderPending() {
   mount(root, h('div.phone',
-    h('header.topbar', h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'business'))),
+    h('header.topbar', serviceBrand("business")),
     h('div.page',
       h('div.empty', h('div.big', state.me.status === 'suspended' ? '⛔' : '⏳'),
         h('h2', state.me.status === 'suspended' ? 'Account suspended' : 'Application received'),
@@ -174,7 +172,7 @@ function renderTabbar() {
 function topbar() {
   const s = state.store;
   return h('header.topbar',
-    h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'business')),
+    serviceBrand("business"),
     h('span.row', h('span.dot', { class: s.active ? 'on' : '' }), h('span.faint', s.active ? 'Open' : 'Closed')));
 }
 

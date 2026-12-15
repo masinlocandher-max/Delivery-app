@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 function loadSecret() {
+  if (process.env.NODE_ENV === 'production' && (!process.env.APP_SECRET || process.env.APP_SECRET.length < 32)) throw new Error('Production requires APP_SECRET (32+ characters)');
   if (process.env.APP_SECRET) return process.env.APP_SECRET;
   const file = path.join(__dirname, '..', 'data', 'secret.key');
   try {

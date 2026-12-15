@@ -1,5 +1,4 @@
-import {
-  createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
+import { serviceBrand, poweredBy, createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
   isActive, time, ago, dateTime, authScreen, cap, plural, parseDate,
   setNotice,
 } from './core.js';
@@ -46,6 +45,7 @@ let refreshTimer = null;
 const SECTIONS = [
   ['dashboard', '📊', 'Dashboard'],
   ['orders', '🧾', 'Orders'],
+  ['special','📦','Special requests'],
   ['riders', '🛵', 'Riders'],
   ['businesses', '🏪', 'Businesses'],
   ['customers', '👥', 'Customers'],
@@ -78,6 +78,7 @@ async function start() {
       if (o.status === 'placed' && o.events.length === 1) toast(`New order ${o.code} from ${o.customer_name}`, 'green');
       scheduleRefresh();
     },
+    special_request:()=>{toast('New special request');scheduleRefresh();},
     riders: () => scheduleRefresh(),
     users: (u) => { toast(u.role === 'merchant' ? 'New business application received' : 'New rider application received'); scheduleRefresh(); },
     rider_location: (p) => liveMap?.setMarker(`r${p.rider_id}`, p.lat, p.lng, '🛵', 'rider'),
@@ -90,7 +91,6 @@ function showAuth() {
     app: 'admin', api, session, onReady: start, allowRegister: false,
     title: 'Operations console',
     tagline: 'Dispatch, riders, stores and pricing — all in one place.',
-    demo: { email: 'admin@hatid.app', password: 'password123' },
   }));
 }
 function logout() { stopEvents?.(); session.clear(); showAuth(); }
@@ -100,7 +100,7 @@ function scheduleRefresh() {
   if (document.querySelector('.modal-back')) return; // don't yank data from under an open form
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
-    if (['dashboard', 'orders', 'riders', 'businesses', 'customers'].includes(state.section)) render();
+    if (['dashboard', 'orders', 'riders', 'businesses', 'customers','special'].includes(state.section)) render();
   }, 800);
 }
 
@@ -115,7 +115,7 @@ async function render() {
   mount(root, h('div.admin', sidebar(stats), main));
   liveMap = null;
   try {
-    const views = { dashboard: viewDashboard, orders: viewOrders, riders: viewRiders, businesses: viewBusinesses, customers: viewCustomers, stores: viewStores, settings: viewSettings };
+    const views = { dashboard: viewDashboard, orders: viewOrders,special:viewSpecialRequests, riders: viewRiders, businesses: viewBusinesses, customers: viewCustomers, stores: viewStores, settings: viewSettings };
     mount(main, await views[state.section](stats));
     if (state.section === 'dashboard') initLiveMap();
   } catch (e) {
@@ -126,7 +126,7 @@ async function render() {
 function sidebar(stats) {
   const counts = { orders: stats?.waiting_for_rider, riders: stats?.riders_pending, businesses: stats?.merchants_pending };
   return h('aside.side',
-    h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'ops')),
+    serviceBrand("ops"),
     SECTIONS.map(([id, ico, label]) => h('button.nav', { class: state.section === id ? 'active' : '', onclick: () => go(id) },
       h('span', ico), label, counts[id] ? h('span.count', counts[id]) : null)),
     h('div.foot', h('div', state.me.name), h('button.link', { style: { color: '#c9ccd3' }, onclick: logout }, 'Sign out')));
@@ -347,7 +347,9 @@ function userTable(users, isRider) {
 
 async function setUserStatus(btn, u, status) {
   if (status === 'suspended' && !confirm(u.role === 'merchant' ? `Suspend ${u.name}? Their store will be closed to customers.` : `Suspend ${u.name}? They will be signed out of the app.`)) return;
-  const r = await busy(btn, () => api(`/admin/users/${u.id}`, { method: 'PATCH', body: { status } }));
+  const verification_reference=status==='active'&&['rider','merchant'].includes(u.role)?prompt('Enter the reference of the completed offline identity, eligibility and document verification. Do not enter ID numbers.'):undefined;
+  if(status==='active'&&['rider','merchant'].includes(u.role)&&!verification_reference)return;
+  const r = await busy(btn, () => api(`/admin/users/${u.id}`, { method: 'PATCH', body: { status,verification_reference } }));
   if (r) { toast(status === 'active' ? `${u.name} is active` : `${u.name} suspended`); render(); }
 }
 
@@ -501,3 +503,30 @@ async function viewSettings() {
 }
 
 start();
+
+async function viewSpecialRequests(){
+  const requests=await api('/admin/special-requests');
+  return [head('Special requests','Review off-marketplace purchases and pickups. Quotes expire after 30 minutes.',h('button.btn',{onclick:render},'Refresh')),
+    ...requests.map(s=>h('article.card.stack',h('div.row.between',h('h3','#'+s.id+' · '+s.pickup_name),h('span.badge.tone-blue',s.state)),
+      h('p.faint',s.customer_name+' · '+s.kind+' · '+ago(s.created_at)),
+      h('p', 'Pickup: '+s.pickup_address),h('p','Drop-off: '+s.dropoff_address),h('p','Instructions: '+s.instructions),
+      s.kind==='buy'&&h('p','Maximum item budget: '+money(s.budget)),
+      s.purchase_amount!=null&&h('p','Quoted total: '+money(s.purchase_amount+s.delivery_fee)),
+      s.quote_note&&h('p.faint',s.quote_note),
+      ['requested','quoted'].includes(s.state)&&h('div.row.wrap',h('button.btn.primary',{onclick:()=>quoteSpecial(s)},s.state==='quoted'?'Refresh quote':'Review and quote'),h('button.btn.danger',{onclick:e=>busy(e.currentTarget,async()=>{const reason=prompt('Reason for declining');if(reason){await api('/admin/special-requests/'+s.id+'/decline',{method:'POST',body:{reason}});render();}})},'Decline')),
+      s.order_id&&h('button.link',{onclick:()=>openOrder(s.order_id)},'Open paid order'))),
+    !requests.length&&h('div.empty','No special requests yet.')];
+}
+function quoteSpecial(s){
+  let close;const coord=(name,value)=>h('input',{name,type:'number',step:'any',required:true,value:value??''});
+  const form=h('form.stack',{onsubmit:async e=>{e.preventDefault();await busy(form.querySelector('button[type=submit]'),async()=>{
+    const b=formData(form);await api('/admin/special-requests/'+s.id+'/quote',{method:'POST',body:{...b,purchase_amount:s.kind==='buy'?Math.round(Number(b.purchase_amount)*100):0,confirm_review:b.confirm_review==='on'}});close();render();
+  });}},
+  h('p.muted','Verify the pickup and drop-off addresses and exact map pins. Delivery fee is calculated by the existing pricing engine. For purchases, confirm the supplier can be paid without a rider cash advance.'),
+  h('div.form-grid',field('Pickup latitude',coord('pickup_lat',s.pickup_lat)),field('Pickup longitude',coord('pickup_lng',s.pickup_lng)),field('Drop-off latitude',coord('dropoff_lat',s.dropoff_lat)),field('Drop-off longitude',coord('dropoff_lng',s.dropoff_lng))),
+  s.kind==='buy'&&field('Confirmed purchase price (₱)',h('input',{name:'purchase_amount',type:'number',min:1,max:s.budget/100,step:'0.01',required:true,value:s.purchase_amount!=null?s.purchase_amount/100:''})),
+  field('Quote details / confirmed availability',h('textarea',{name:'quote_note',required:true,minlength:5,maxlength:500},s.quote_note||'')),
+  h('label.choice',h('input',{name:'confirm_review',type:'checkbox',required:true}),h('span','I verified permitted goods, supplier availability, both pickup/drop-off pins and cashless supplier funding.')),
+  h('button.btn.primary.block',{type:'submit'},'Send quote'));
+  close=modal('Quote special request #'+s.id,form);
+}

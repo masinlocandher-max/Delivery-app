@@ -1,5 +1,4 @@
-import {
-  createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field,
+import { serviceBrand, poweredBy, createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field,
   STATUS, isActive, ago, dateTime, authScreen, cap,
 } from './core.js';
 import { createMap } from './map.js';
@@ -29,7 +28,7 @@ let lastSent = 0;
 const NEXT_ACTION = {
   accepted: { label: 'I’ve picked up the order', hint: 'Confirm once the store hands you the items.' },
   picked_up: { label: 'Start delivery', hint: 'Head to the customer’s pin.' },
-  in_transit: { label: 'Mark as delivered', hint: 'Hand over the order and collect payment if COD.' },
+  in_transit: { label: 'Mark as delivered', hint: 'Hand over the prepaid order. Do not collect cash.' },
 };
 
 // ---------- boot ----------
@@ -60,9 +59,8 @@ function showAuth() {
     h('option', { value: 'motorcycle' }, 'Motorcycle'), h('option', { value: 'bicycle' }, 'Bicycle'), h('option', { value: 'car' }, 'Car'));
   mount(root, authScreen({
     app: 'rider', api, session, onReady: start,
-    title: 'Ride with Hatid',
+    title: 'Deliver with Hatid',
     tagline: 'Choose your hours, see the pay before you accept, and get paid for every trip.',
-    demo: { email: 'rider@hatid.app', password: 'password123' },
     extraRegisterFields: () => [
       field('Vehicle', vehicle),
       field('Plate number', h('input', { name: 'plate', placeholder: 'Leave blank for bicycle' })),
@@ -80,7 +78,7 @@ function logout() {
 
 function renderPending() {
   mount(root, h('div.phone',
-    h('header.topbar', h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'rider'))),
+    h('header.topbar', serviceBrand("rider")),
     h('div.page',
       h('div.empty', h('div.big', '⏳'),
         h('h2', state.me.status === 'suspended' ? 'Account suspended' : 'Almost there'),
@@ -178,7 +176,7 @@ function gpsNotice() {
       h('div.row.wrap', { style: { marginTop: '8px' } },
         h('button.btn.small', { onclick: retryGps }, 'Try again'),
         !online && h('button.btn.small', { onclick: (e) => goOnline(e.target, { skipGps: true }) }, 'Go online without GPS'),
-        h('button.btn.small', { onclick: startDemoGps }, 'Demo: simulate GPS'))));
+        null)));
 }
 async function retryGps(e) {
   const btn = e?.target;
@@ -321,7 +319,7 @@ function dutyCard() {
 // ---------- jobs ----------
 function viewJobs() {
   const head = h('header.topbar',
-    h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'rider')),
+    serviceBrand("rider"),
     h('span.faint', state.me.name.split(' ')[0]));
   if (state.active) return [head, h('div.page', dutyCard(), h('div.map.tall', { id: 'job-map' }), h('div.stack', { id: 'job-info' }))];
 
@@ -353,7 +351,7 @@ function jobCard(o) {
       h('span.ic.a'), h('div', h('b', o.merchant_name), h('div.faint', o.merchant_address),
         o.merchant_owner_id && o.store_status !== 'new' && h('div.faint', o.store_status === 'ready' ? '✅ Ready for pickup' : '🍳 Being prepared')),
       h('span.line'), h('span'),
-      h('span.ic.b'), h('div', h('b', 'Drop-off'), h('div.faint', o.address))),
+      h('span.ic.b'), h('div', h('b', 'Drop-off'), h('div.faint', 'Exact address after acceptance'))),
     h('div.row.between',
       h('span.faint', `${o.items.reduce((s, i) => s + i.qty, 0)} items · ${o.payment_method === 'cod' ? `Collect ${money(o.total)} cash` : 'Prepaid'}`),
       h('button.btn.primary', {
@@ -405,11 +403,11 @@ function updateJob(fit = false) {
       h('p.muted', stop.addr),
       stopDistance(o),
       toStore && o.merchant_owner_id && h('span.badge', { class: o.store_status === 'ready' ? 'tone-green' : 'tone-amber' }, kitchen),
-      !toStore && o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
+      (o.special_request || !toStore) && o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
       h('div.row.wrap',
         h('a.btn.small', { href: mapsLink(stop.lat, stop.lng), target: '_blank', rel: 'noopener' }, '🧭 Navigate'),
         !toStore && o.customer_phone && h('a.btn.small', { href: `tel:${o.customer_phone}` }, '📞 Call customer'),
-        h('button.btn.small', { onclick: toggleSimulate }, state.simulate ? '■ Stop simulated GPS' : '▶ Simulate GPS'))),
+        null)),
     next && h('div.stack',
       h('button.btn.primary.block.big', {
         disabled: waitingForStore,

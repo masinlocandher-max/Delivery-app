@@ -31,9 +31,15 @@ export function createApi(session, onUnauthorized) {
 export function connectEvents(session, handlers) {
   let es;
   let closed = false;
-  const open = () => {
+  const open = async () => {
     if (closed || !session.token) return;
-    es = new EventSource(`/api/events?token=${encodeURIComponent(session.token)}`);
+    try {
+      const response=await fetch('/api/events/ticket',{method:'POST',headers:{Authorization:'Bearer '+session.token}});
+      if(!response.ok)throw new Error('Live updates unavailable');
+      const {ticket}=await response.json();
+      if(closed)return;
+      es=new EventSource('/api/events?ticket='+encodeURIComponent(ticket));
+    } catch {if(!closed)setTimeout(open,5000);return;}
     for (const [name, fn] of Object.entries(handlers)) {
       es.addEventListener(name, (e) => fn(JSON.parse(e.data)));
     }
@@ -159,8 +165,8 @@ export function modal(title, body, { onClose } = {}) {
 export function setNotice(message) { sessionStorage.setItem('hatid.notice', message); }
 
 // Shared sign-in / sign-up screen. `extra` lets the rider app add vehicle fields.
-export function authScreen({ app, title, tagline, api, session, onReady, allowRegister = true, extraRegisterFields = () => [], demo }) {
-  let mode = 'login';
+export function authScreen({ app, title, tagline, api, session, onReady, allowRegister = true, extraRegisterFields = () => [], demo, initialMode='login', onBack }) {
+  let mode = initialMode;
   const notice = sessionStorage.getItem('hatid.notice');
   sessionStorage.removeItem('hatid.notice');
   const root = h('div.auth');
@@ -172,6 +178,11 @@ export function authScreen({ app, title, tagline, api, session, onReady, allowRe
         const btn = form.querySelector('button[type=submit]');
         await busy(btn, async () => {
           const data = formData(form);
+          if(isReg && app==='customer'){
+            if(data.password!==data.confirm_password)throw new Error('Passwords do not match');
+            data.accepted_terms=data.accepted_terms==='on';
+            delete data.confirm_password;
+          }
           const res = isReg
             ? await api('/auth/register', { method: 'POST', body: { ...data, role: app } })
             : await api('/auth/login', { method: 'POST', body: { ...data, role: app } });
@@ -185,12 +196,15 @@ export function authScreen({ app, title, tagline, api, session, onReady, allowRe
     isReg && field('Mobile number', h('input', { name: 'phone', type: 'tel', required: true, placeholder: '09XX XXX XXXX', autocomplete: 'tel' })),
     field('Password', h('input', { name: 'password', type: 'password', required: true, minlength: isReg ? 8 : undefined, autocomplete: isReg ? 'new-password' : 'current-password', value: mode === 'login' ? demo?.password : undefined }),
       isReg ? 'At least 8 characters' : null),
+    isReg && app==='customer' && field('Confirm password',h('input',{name:'confirm_password',type:'password',required:true,minlength:8,autocomplete:'new-password'})),
+    isReg && app==='customer' && h('label.choice',h('input',{type:'checkbox',name:'accepted_terms',required:true}),h('span','I accept the ',h('a',{href:'/terms.html',target:'_blank',rel:'noopener'},'Terms of Service'),' and ',h('a',{href:'/privacy.html',target:'_blank',rel:'noopener'},'Privacy Notice'),'.')),
     isReg && extraRegisterFields(),
     h('button.btn.primary.block', { type: 'submit' }, isReg ? 'Create account' : 'Sign in'));
 
     mount(root,
       h('div.auth-card',
-        h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid'),
+        serviceBrand(),
+        h('div.brand-rule',{'aria-hidden':'true'},h('i'),h('i'),h('i')),
         h('h1', title),
         h('p.muted', tagline),
         notice && h('div.notice.bad', { role: 'alert' }, h('span', '⚠️'), h('div', notice)),
@@ -198,8 +212,19 @@ export function authScreen({ app, title, tagline, api, session, onReady, allowRe
         allowRegister && h('p.switch', isReg ? 'Already have an account? ' : 'New here? ',
           h('button.link', { type: 'button', onclick: () => { mode = isReg ? 'login' : 'register'; render(); } },
             isReg ? 'Sign in' : 'Create an account')),
-        demo && mode === 'login' && h('p.demo-note', `Demo account pre-filled: ${demo.email} / ${demo.password}`)));
+        onBack && h('button.link',{type:'button',onclick:onBack},'Continue browsing'),
+        h('a.service-return',{href:'https://www.masinloc-zambales.com/connect.html'},'Back to Masinloc Connect'), poweredBy()));
   };
   render();
   return root;
+}
+
+export function serviceBrand(role='') {
+  return h('a.brand',{href:'/', 'aria-label':'Pahaliw, Masinloc Connect'},
+    h('span.brand-mark',h('img',{src:'/assets/brand/masinloc-connect-icon.png',alt:''})),
+    h('span.brand-text',h('b','PAHALIW'+(role?' · '+role:'')),h('small','Masinloc Connect')));
+}
+export function poweredBy(){
+  return h('a.powered-by',{href:'https://senzpr.com/',target:'_blank',rel:'noopener noreferrer'},
+    h('span','Powered by'),h('img',{src:'/assets/brand/senz-mark.png',alt:''}),h('b','SENZ'));
 }

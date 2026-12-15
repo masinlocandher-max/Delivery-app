@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { hashPassword, verifyPassword, issueToken, readToken } = require('./auth');
 const { quote } = require('./pricing');
 const events = require('./events');
+const payments = require('./payments');
 
 const ACTIVE_STATUSES = ['accepted', 'picked_up', 'in_transit'];
 const RIDER_NEXT = { accepted: 'picked_up', picked_up: 'in_transit', in_transit: 'delivered' };
@@ -27,7 +28,23 @@ const fail = (status, message) => { throw new HttpError(status, message); };
 function createApp(db) {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '100kb' }));
+  app.use(express.json({ limit: '100kb', verify:(req,res,buf)=>{if(req.path==='/webhooks/paymongo')req.rawBody=Buffer.from(buf);} }));
+  app.use((req,res,next)=>{
+    res.set('X-Content-Type-Options','nosniff');res.set('X-Frame-Options','DENY');res.set('Referrer-Policy','no-referrer');
+    if(req.path.startsWith('/api/'))res.set('Cache-Control','no-store');
+    next();
+  });
+  const attempts=new Map();
+  const tickets=new Map();
+  function limitAuth(req,res,next){
+    const now=Date.now();
+    for(const [k,v] of attempts)if(v.until<=now)attempts.delete(k);
+    const key=req.ip,a=attempts.get(key)||{count:0,until:now+600000};
+    if(attempts.size>=10000&&!attempts.has(key))return next(new HttpError(429,'Try again later'));
+    a.count++;attempts.set(key,a);
+    if(a.count>60){res.set('Retry-After','600');return next(new HttpError(429,'Too many attempts'));}
+    next();
+  }
 
   // ---------- helpers ----------
   const getSettings = () => {
@@ -86,6 +103,7 @@ function createApp(db) {
       LEFT JOIN riders rd ON rd.user_id = o.rider_id
       WHERE o.id = ?`).get(id);
     if (!o) return null;
+    o.special_request=Boolean(db.prepare('SELECT 1 FROM special_requests WHERE order_id=?').get(id));
     o.items = db.prepare('SELECT product_id, name, price, qty FROM order_items WHERE order_id = ?').all(id);
     o.events = db.prepare('SELECT status, note, lat, lng, accuracy, created_at FROM order_events WHERE order_id = ? ORDER BY id').all(id);
     return { ...o };
@@ -93,7 +111,11 @@ function createApp(db) {
 
   // What each role is allowed to see of an order.
   function viewFor(user, o) {
-    if ((user.role === 'rider' && o.rider_id !== user.id) || user.role === 'merchant') {
+    if (user.role === 'rider' && o.rider_id !== user.id) {
+      const {customer_phone,customer_name,customer_id,address,lat,lng,notes,events,rating_comment,...rest}=o;
+      return rest;
+    }
+    if (user.role === 'merchant') {
       // Riders browsing the open job board don't get the customer's phone number.
       const { customer_phone, ...rest } = o;
       return rest;
@@ -131,7 +153,8 @@ function createApp(db) {
     const o = loadOrder(id);
     if (!o) return;
     events.toUsers([o.customer_id], 'order', o);
-    events.toUsers([o.rider_id, previousRiderId], 'order', o);
+    events.toUsers([o.rider_id], 'order', o);
+    if(previousRiderId && previousRiderId!==o.rider_id)events.toUsers([previousRiderId],'order',{id:o.id,code:o.code,status:o.status,rider_id:o.rider_id});
     events.toRole('admin', 'order', o);
     if (o.merchant_owner_id) {
       const { customer_phone, ...forStore } = o;
@@ -144,7 +167,7 @@ function createApp(db) {
   // ---------- auth middleware ----------
   function authenticate(req, _res, next) {
     const header = req.get('authorization') || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : req.query.token;
+    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
     const data = readToken(token);
     if (data) {
       const u = db.prepare('SELECT * FROM users WHERE id = ?').get(data.uid);
@@ -177,9 +200,10 @@ function createApp(db) {
   api.use(authenticate);
 
   // ---------- auth ----------
-  api.post('/auth/register', h((req) => {
+  api.post('/auth/register', limitAuth, h((req) => {
     const b = req.body || {};
     const role = ['rider', 'merchant'].includes(b.role) ? b.role : 'customer';
+    if(role==='customer' && b.accepted_terms!==true)fail(400,'Accept the terms and privacy notice to register');
     const name = str(b.name, 'Name', { max: 80 });
     const email = str(b.email, 'Email', { max: 120 }).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Email looks invalid');
@@ -202,6 +226,7 @@ function createApp(db) {
       const status = role === 'customer' ? 'active' : 'pending';
       const r = db.prepare('INSERT INTO users (role, name, email, phone, password_hash, status) VALUES (?, ?, ?, ?, ?, ?)')
         .run(role, name, email, phone, hashPassword(password), status);
+      if(role==='customer')db.prepare("INSERT INTO customer_consents(user_id,policy_version) VALUES(?,'2026-12-16-draft')").run(r.lastInsertRowid);
       if (role === 'rider') {
         const vehicle = ['motorcycle', 'bicycle', 'car'].includes(b.vehicle) ? b.vehicle : 'motorcycle';
         db.prepare('INSERT INTO riders (user_id, vehicle, plate) VALUES (?, ?, ?)')
@@ -218,7 +243,7 @@ function createApp(db) {
     return { token: issueToken(user), user: publicUser(user) };
   }));
 
-  api.post('/auth/login', h((req) => {
+  api.post('/auth/login', limitAuth, h((req) => {
     const b = req.body || {};
     const email = str(b.email, 'Email').toLowerCase();
     const password = str(b.password, 'Password', { max: 100 });
@@ -235,9 +260,44 @@ function createApp(db) {
     return out;
   }));
 
-  api.get('/events', (req, _res, next) => { req.allowPending = true; next(); }, requireRole(), (req, res) => {
-    events.subscribe(req, res, req.user);
+  api.post('/events/ticket',(req,_res,next)=>{req.allowPending=true;next();},requireRole(),h(req=>{
+    const now=Date.now();
+    for(const [k,v] of tickets)if(v.until<=now)tickets.delete(k);
+    if(tickets.size>=10000)fail(503,'Live updates busy');
+    const ticket=crypto.randomBytes(32).toString('hex');
+    tickets.set(ticket,{id:req.user.id,until:now+30000});
+    return {ticket};
+  }));
+  api.get('/events',(req,res,next)=>{
+    const ticket=typeof req.query.ticket==='string'?req.query.ticket:'';
+    const t=tickets.get(ticket);
+    tickets.delete(ticket);
+    if(!t||t.until<=Date.now())return next(new HttpError(401,'Live update ticket expired'));
+    const user=db.prepare('SELECT * FROM users WHERE id=?').get(t.id);
+    if(!user||user.status==='suspended')return next(new HttpError(403,'Account unavailable'));
+    events.subscribe(req,res,user);
   });
+
+  // ---------- public catalog: no accounts, order information or owner identifiers ----------
+  api.get('/catalog/merchants',h(()=>{
+    return db.prepare(`SELECT m.id,m.name,m.category,m.emoji,m.address,m.lat,m.lng,m.prep_minutes,
+      (SELECT COUNT(*) FROM products p WHERE p.merchant_id=m.id AND p.available=1) AS product_count
+      FROM merchants m WHERE m.active=1 ORDER BY m.name LIMIT 500`).all();
+  }));
+  api.get('/catalog/merchants/:id',h(req=>{
+    const m=db.prepare('SELECT id,name,category,emoji,address,lat,lng,prep_minutes FROM merchants WHERE active=1 AND id=?').get(req.params.id);
+    if(!m)fail(404,'Store not available');
+    m.products=db.prepare('SELECT id,name,description,price FROM products WHERE merchant_id=? AND available=1 ORDER BY id LIMIT 1000').all(m.id);
+    return m;
+  }));
+  api.get('/catalog/products',h(req=>{
+    const q=typeof req.query.q==='string'?req.query.q.trim().slice(0,100):'';
+    const like='%'+q+'%';
+    return db.prepare(`SELECT p.id,p.name,p.description,p.price,m.id AS merchant_id,m.name AS merchant_name,m.category
+      FROM products p JOIN merchants m ON m.id=p.merchant_id
+      WHERE p.available=1 AND m.active=1 AND (p.name LIKE ? OR m.name LIKE ? OR p.description LIKE ? OR m.category LIKE ?)
+      ORDER BY p.id LIMIT 100`).all(like,like,like,like);
+  }));
 
   // ---------- catalog ----------
   api.get('/merchants', requireRole(), h((req) => {
@@ -263,14 +323,60 @@ function createApp(db) {
     return quote(getSettings(), m, lat, lng);
   }));
 
-  api.post('/orders', requireRole('customer'), h((req) => {
+  // Off-marketplace requests: staff confirms feasibility, locations and costs before any payment.
+  api.post('/special-requests',requireRole('customer'),h(req=>{
+    if(process.env.HATID_ACCEPT_SPECIAL_REQUESTS!=='1')fail(503,'Special requests are not open yet');
+    const b=req.body||{};
+    if(!['buy','pickup'].includes(b.kind))fail(400,'Choose a request type');
+    if(b.confirm_allowed!==true)fail(400,'Confirm that the request involves permitted goods');
+    const pending=db.prepare("SELECT COUNT(*) AS n FROM special_requests WHERE customer_id=? AND state IN ('requested','quoted','checkout')").get(req.user.id).n;
+    if(pending>=5)fail(409,'You already have five open requests');
+    const pickup=str(b.pickup_name,'Store or pickup name',{min:2,max:100});
+    const pickupAddress=str(b.pickup_address,'Pickup address',{min:5,max:200});
+    const dropoff=str(b.dropoff_address,'Delivery address',{min:5,max:200});
+    const instructions=str(b.instructions,'Instructions',{min:5,max:1200});
+    const budget=b.kind==='buy'?num(b.budget,'Maximum purchase budget',{min:100,max:1000000,int:true}):0;
+    const id=db.prepare('INSERT INTO special_requests(customer_id,kind,pickup_name,pickup_address,dropoff_address,instructions,budget) VALUES(?,?,?,?,?,?,?)').run(req.user.id,b.kind,pickup,pickupAddress,dropoff,instructions,budget).lastInsertRowid;
+    events.toRole('admin','special_request',{id:Number(id)});
+    return db.prepare('SELECT * FROM special_requests WHERE id=?').get(id);
+  }));
+  api.get('/special-requests',requireRole('customer'),h(req=>db.prepare('SELECT * FROM special_requests WHERE customer_id=? ORDER BY id DESC LIMIT 100').all(req.user.id)));
+  api.post('/special-requests/:id/cancel',requireRole('customer'),h(req=>{
+    const r=db.prepare("UPDATE special_requests SET state='cancelled',updated_at=datetime('now') WHERE id=? AND customer_id=? AND state IN ('requested','quoted')").run(req.params.id,req.user.id);
+    if(!r.changes)fail(409,'Request cannot be cancelled here');
+    return {ok:true};
+  }));
+  api.post('/special-requests/:id/pay',requireRole('customer'),async(req,res,next)=>{try{
+    if(process.env.HATID_ACCEPT_SPECIAL_REQUESTS!=='1'||process.env.HATID_ACCEPT_ORDERS!=='1')fail(503,'Special request payment is closed');
+    payments.settings();
+    const r=db.prepare("SELECT *,quote_expires_at>datetime('now') AS valid FROM special_requests WHERE id=? AND customer_id=?").get(req.params.id,req.user.id);
+    if(!r)fail(404,'Request not found');
+    if(r.state!=='quoted'||!r.valid)fail(409,'An active quote is required');
+    if(db.prepare("SELECT 1 FROM prepaid_checkouts WHERE customer_id=? AND state='pending'").get(req.user.id))fail(409,'Resolve your pending payment first');
+    const reference='PH-'+crypto.randomBytes(12).toString('hex');
+    const amount=r.purchase_amount+r.delivery_fee;
+    const snapshot={special_request_id:r.id,subtotal:r.purchase_amount,q:{delivery_fee:r.delivery_fee,rider_earning:r.rider_earning,distance_km:r.distance_km},lat:r.dropoff_lat,lng:r.dropoff_lng,address:r.dropoff_address,notes:r.instructions,items:[{id:null,name:r.kind==='buy'?'Special purchase (quoted)':'Special pickup',price:r.purchase_amount,qty:1}]};
+    tx(()=>{
+      db.prepare('INSERT INTO prepaid_checkouts(reference,customer_id,snapshot,amount) VALUES(?,?,?,?)').run(reference,req.user.id,JSON.stringify(snapshot),amount);
+      db.prepare("UPDATE special_requests SET state='checkout',checkout_reference=?,updated_at=datetime('now') WHERE id=?").run(reference,r.id);
+    });
+    const session=await payments.create(reference,amount);
+    const url=new URL(session.attributes.checkout_url);
+    if(url.origin!=='https://checkout.paymongo.com'||!/^cs_[A-Za-z0-9]+$/.test(session.id))fail(502,'Unexpected payment checkout response');
+    db.prepare('UPDATE prepaid_checkouts SET session_id=?,checkout_url=? WHERE reference=?').run(session.id,url.href,reference);
+    res.json({reference,checkout_url:url.href});
+  }catch(e){next(e);}});
+
+  api.post('/orders', requireRole('customer'), async (req,res,next) => { try {
     const b = req.body || {};
     const m = db.prepare('SELECT * FROM merchants WHERE id = ? AND active = 1').get(b.merchant_id);
     if (!m) fail(404, 'Store not found or closed');
     const [lat, lng] = coords(b.lat, b.lng);
     const address = str(b.address, 'Delivery address', { min: 5, max: 200 });
     const notes = str(b.notes, 'Notes', { optional: true, max: 300 });
-    const payment = b.payment_method === 'ewallet' ? 'ewallet' : 'cod';
+    if (b.payment_method !== 'ewallet') fail(400,'Prepaid online payment is required; COD is unavailable');
+    if(process.env.HATID_ACCEPT_ORDERS!=='1')fail(503,'Online ordering is closed');
+    payments.settings();
     if (!Array.isArray(b.items) || b.items.length === 0) fail(400, 'Your cart is empty');
     if (b.items.length > 50) fail(400, 'Too many items');
 
@@ -289,22 +395,79 @@ function createApp(db) {
     const q = quote(getSettings(), m, lat, lng);
     if (!q.serviceable) fail(400, `Sorry, that address is ${q.distance_km} km away — outside our delivery area`);
 
-    const id = tx(() => {
-      const code = 'HT-' + crypto.randomBytes(3).toString('hex').toUpperCase();
-      const r = db.prepare(`INSERT INTO orders
-        (code, customer_id, merchant_id, subtotal, delivery_fee, total, rider_earning, distance_km, payment_method, address, lat, lng, notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(code, req.user.id, m.id, subtotal, q.delivery_fee, subtotal + q.delivery_fee, q.rider_earning,
-          q.distance_km, payment, address, lat, lng, notes);
-      const oid = Number(r.lastInsertRowid);
-      const addItem = db.prepare('INSERT INTO order_items (order_id, product_id, name, price, qty) VALUES (?, ?, ?, ?, ?)');
-      for (const { p, qty } of merged.values()) addItem.run(oid, p.id, p.name, p.price, qty);
-      addEvent(oid, 'placed', null, req.user.id);
-      return oid;
+    const existing=db.prepare("SELECT * FROM prepaid_checkouts WHERE customer_id=? AND order_id IS NULL AND state='pending' ORDER BY created_at DESC LIMIT 1").get(req.user.id);
+    if(existing) return res.status(409).json({error:'You already have a pending checkout. Open it from your account before placing another order.',reference:existing.reference});
+    const reference='HT-'+crypto.randomBytes(12).toString('hex');
+    const snapshot={merchant_id:m.id,subtotal,q,lat,lng,address,notes,items:[...merged.values()].map(({p,qty})=>({id:p.id,name:p.name,price:p.price,qty}))};
+    db.prepare('INSERT INTO prepaid_checkouts(reference,customer_id,snapshot,amount) VALUES (?,?,?,?)').run(reference,req.user.id,JSON.stringify(snapshot),subtotal+q.delivery_fee);
+    const session=await payments.create(reference,subtotal+q.delivery_fee);
+    const url=new URL(session.attributes.checkout_url);
+    if(url.origin!=='https://checkout.paymongo.com'||!/^cs_[A-Za-z0-9]+$/.test(session.id))fail(502,'Unexpected payment checkout response');
+    db.prepare('UPDATE prepaid_checkouts SET session_id=?,checkout_url=? WHERE reference=?').run(session.id,url.href,reference);
+    res.json({reference,checkout_url:url.href});
+    } catch(e){next(e);}
+  });
+
+  function finalizeCheckout(checkout,session){
+    const paymentId=payments.paid(session,checkout);
+    if(!paymentId)return null;
+    let created=false;
+    const id=tx(()=>{
+      const row=db.prepare('SELECT * FROM prepaid_checkouts WHERE reference=?').get(checkout.reference);
+      if(row.order_id)return row.order_id;
+      const s=JSON.parse(row.snapshot);
+      let special;
+      if(s.special_request_id){
+        special=db.prepare("SELECT * FROM special_requests WHERE id=? AND checkout_reference=? AND state='checkout'").get(s.special_request_id,row.reference);
+        if(!special)fail(409,'Special request needs reconciliation');
+        const pickup=db.prepare("INSERT INTO merchants(name,category,emoji,address,lat,lng,prep_minutes,active) VALUES(?,'Internal special pickup','📦',?,?,?,0,0)").run(special.pickup_name,special.pickup_address,special.pickup_lat,special.pickup_lng);
+        s.merchant_id=Number(pickup.lastInsertRowid);
+      }
+      const o=db.prepare("INSERT INTO orders(code,customer_id,merchant_id,subtotal,delivery_fee,total,rider_earning,distance_km,payment_method,address,lat,lng,notes) VALUES (?,?,?,?,?,?,?,?,'ewallet',?,?,?,?)").run(row.reference,row.customer_id,s.merchant_id,s.subtotal,s.q.delivery_fee,row.amount,s.q.rider_earning,s.q.distance_km,s.address,s.lat,s.lng,s.notes);
+      const oid=Number(o.lastInsertRowid);
+      const add=db.prepare('INSERT INTO order_items(order_id,product_id,name,price,qty) VALUES (?,?,?,?,?)');
+      for(const p of s.items)add.run(oid,p.id,p.name,p.price,p.qty);
+      db.prepare("UPDATE prepaid_checkouts SET order_id=?,payment_id=?,state='paid' WHERE reference=?").run(oid,paymentId,row.reference);
+      db.prepare('INSERT INTO settlement_ledger(order_id,payment_id,gross,merchant_due,rider_due,platform_gross) VALUES (?,?,?,?,?,?)').run(oid,paymentId,row.amount,s.subtotal,s.q.rider_earning,s.q.delivery_fee-s.q.rider_earning);
+      if(special)db.prepare("UPDATE special_requests SET state='paid',order_id=?,pickup_merchant_id=?,updated_at=datetime('now') WHERE id=?").run(oid,s.merchant_id,special.id);
+      addEvent(oid,'placed',special?'Verified special request payment received':'Verified online payment received',row.customer_id);
+      created=true;return oid;
     });
-    broadcastOrder(id);
+    if(created)broadcastOrder(id);
     return loadOrder(id);
+  }
+  api.get('/checkout/pending',requireRole('customer'),h(req=>{
+    const c=db.prepare("SELECT reference,checkout_url FROM prepaid_checkouts WHERE customer_id=? AND state='pending' ORDER BY created_at DESC LIMIT 1").get(req.user.id);
+    return c||null;
   }));
+  api.post('/checkout/:reference/verify',requireRole('customer'),async(req,res,next)=>{try{
+    const c=db.prepare('SELECT * FROM prepaid_checkouts WHERE reference=? AND customer_id=?').get(req.params.reference,req.user.id);
+    if(!c)fail(404,'Checkout not found');
+    if(c.order_id)return res.json({status:'paid',order:loadOrder(c.order_id)});
+    if(!c.session_id)return res.json({status:'pending',checkout_url:null});
+    const session=await payments.retrieve(c.session_id);
+    const order=finalizeCheckout(c,session);
+    if(order)return res.json({status:'paid',order});
+    if(session.attributes?.status==='expired'){
+      tx(()=>{
+        db.prepare("UPDATE prepaid_checkouts SET state='expired' WHERE reference=? AND order_id IS NULL").run(c.reference);
+        db.prepare("UPDATE special_requests SET state='quoted',checkout_reference=NULL,updated_at=datetime('now') WHERE checkout_reference=? AND state='checkout'").run(c.reference);
+      });
+      return res.json({status:'expired'});
+    }
+    res.json({status:'pending',checkout_url:c.checkout_url});
+  }catch(e){next(e);}});
+  app.post('/webhooks/paymongo',async(req,res,next)=>{try{
+    if(!payments.verify(req.rawBody,req.get('Paymongo-Signature')))return res.status(401).json({error:'Invalid signature'});
+    const e=req.body?.data, a=e?.attributes||e;
+    if(a?.type!=='checkout_session.payment.paid')return res.json({ok:true});
+    const session=a.data;
+    const c=db.prepare('SELECT * FROM prepaid_checkouts WHERE session_id=?').get(session?.id||'');
+    if(!c||c.order_id)return res.json({ok:true});
+    const verified=await payments.retrieve(c.session_id);
+    if(!finalizeCheckout(c,verified))return res.status(503).json({error:'Payment not yet verified'});
+    res.json({ok:true});
+  }catch(e){next(e);}});
 
   api.post('/orders/:id/rate', requireRole('customer'), h((req) => {
     const o = loadOrder(req.params.id);
@@ -360,6 +523,7 @@ function createApp(db) {
     tx(() => {
       db.prepare('UPDATE orders SET status = \'cancelled\', cancel_reason = ?, updated_at = datetime(\'now\') WHERE id = ?').run(reason, o.id);
       addEvent(o.id, 'cancelled', reason, req.user.id);
+      db.prepare("UPDATE settlement_ledger SET state='refund_required',updated_at=datetime('now') WHERE order_id=? AND state='held'").run(o.id);
     });
     broadcastOrder(o.id);
     return loadOrder(o.id);
@@ -389,9 +553,9 @@ function createApp(db) {
     return { ok: true };
   }));
 
-  api.get('/rider/jobs', requireRole('rider'), h(() => {
+  api.get('/rider/jobs', requireRole('rider'), h((req) => {
     const ids = db.prepare(`SELECT id FROM orders WHERE status = 'placed' AND rider_id IS NULL ORDER BY id`).all();
-    return ids.map((r) => { const { customer_phone, ...o } = loadOrder(r.id); return o; });
+    return ids.map(r=>viewFor(req.user,loadOrder(r.id)));
   }));
 
   api.post('/orders/:id/accept', requireRole('rider'), h((req) => {
@@ -430,6 +594,7 @@ function createApp(db) {
       const fix = readFix(req.body);
       saveRiderFix(req.user.id, fix);
       addEvent(o.id, next, null, req.user.id, fix);
+      if(next==='delivered')db.prepare("UPDATE settlement_ledger SET state='payable',updated_at=datetime('now') WHERE order_id=? AND state='held'").run(o.id);
     });
     broadcastOrder(o.id);
     return loadOrder(o.id);
@@ -451,6 +616,26 @@ function createApp(db) {
   // ---------- admin ----------
   const admin = express.Router();
   admin.use(requireRole('admin'));
+  admin.get('/special-requests',h(()=>db.prepare("SELECT s.*,u.name AS customer_name FROM special_requests s JOIN users u ON u.id=s.customer_id ORDER BY CASE s.state WHEN 'requested' THEN 0 WHEN 'quoted' THEN 1 ELSE 2 END,s.id DESC LIMIT 200").all()));
+  admin.post('/special-requests/:id/quote',h(req=>{
+    const r=db.prepare("SELECT * FROM special_requests WHERE id=?").get(req.params.id);
+    if(!r||!['requested','quoted'].includes(r.state))fail(409,'Request is not available for quotation');
+    const b=req.body||{};
+    if(b.confirm_review!==true)fail(400,'Confirm pickup, permitted goods, supplier availability and purchase funding');
+    const [pl,pn]=coords(b.pickup_lat,b.pickup_lng),[dl,dn]=coords(b.dropoff_lat,b.dropoff_lng);
+    const q=quote(getSettings(),{lat:pl,lng:pn,prep_minutes:0},dl,dn);
+    if(!q.serviceable)fail(400,'Outside delivery service area');
+    const amount=r.kind==='buy'?num(b.purchase_amount,'Purchase amount',{min:100,max:r.budget,int:true}):0;
+    const note=str(b.quote_note,'Quote details',{min:5,max:500});
+    db.prepare("UPDATE special_requests SET state='quoted',purchase_amount=?,delivery_fee=?,rider_earning=?,distance_km=?,pickup_lat=?,pickup_lng=?,dropoff_lat=?,dropoff_lng=?,quote_note=?,quoted_by=?,quote_expires_at=datetime('now','+30 minutes'),updated_at=datetime('now') WHERE id=?").run(amount,q.delivery_fee,q.rider_earning,q.distance_km,pl,pn,dl,dn,note,req.user.id,r.id);
+    return db.prepare('SELECT * FROM special_requests WHERE id=?').get(r.id);
+  }));
+  admin.post('/special-requests/:id/decline',h(req=>{
+    const note=str(req.body?.reason,'Reason',{min:3,max:500});
+    const r=db.prepare("UPDATE special_requests SET state='declined',quote_note=?,updated_at=datetime('now') WHERE id=? AND state IN ('requested','quoted')").run(note,req.params.id);
+    if(!r.changes)fail(409,'Request cannot be declined');
+    return {ok:true};
+  }));
 
   admin.get('/stats', h(() => {
     const today = "date(created_at, '+8 hours') = date('now', '+8 hours')"; // Manila time
@@ -497,7 +682,13 @@ function createApp(db) {
     if (u.id === req.user.id) fail(400, 'You cannot change your own status');
     const status = req.body?.status;
     if (!['active', 'suspended'].includes(status)) fail(400, 'Status must be active or suspended');
-    db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, u.id);
+    if(status==='active' && ['rider','merchant'].includes(u.role)){
+      const reference=str(req.body?.verification_reference,'Verification record reference',{min:5,max:160});
+      tx(()=>{
+        db.prepare('INSERT INTO verification_reviews(user_id,reviewer_id,reference) VALUES(?,?,?)').run(u.id,req.user.id,reference);
+        db.prepare('UPDATE users SET status=? WHERE id=?').run(status,u.id);
+      });
+    }else db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, u.id);
     if (status === 'suspended' && u.role === 'rider') db.prepare('UPDATE riders SET online = 0 WHERE user_id = ?').run(u.id);
     if (u.role === 'merchant') {
       // Approving a new business opens its store; suspending an owner closes it.
@@ -505,6 +696,7 @@ function createApp(db) {
       if (status === 'active' && u.status === 'pending') db.prepare('UPDATE merchants SET active = 1 WHERE owner_id = ?').run(u.id);
     }
     events.toUsers([u.id], 'account', { status });
+    events.closeUser(u.id);
     return { ok: true };
   }));
 
@@ -524,6 +716,16 @@ function createApp(db) {
     });
     broadcastOrder(o.id, { previousRiderId: o.rider_id });
     return loadOrder(o.id);
+  }));
+
+  admin.get('/settlements',h(()=>db.prepare("SELECT l.*,o.code,o.status,o.merchant_id,o.rider_id FROM settlement_ledger l JOIN orders o ON o.id=l.order_id ORDER BY l.order_id DESC LIMIT 500").all()));
+  admin.post('/settlements/:id/reconcile',h(req=>{
+    const l=db.prepare('SELECT * FROM settlement_ledger WHERE order_id=?').get(req.params.id);
+    if(!l||!['payable','refund_required'].includes(l.state))fail(409,'Settlement not available');
+    const reference=str(req.body?.reference,'Verified external transaction reference',{min:5,max:160});
+    const state=l.state==='payable'?'reconciled':'refunded';
+    db.prepare("UPDATE settlement_ledger SET state=?,reconciliation_ref=?,reconciled_by=?,updated_at=datetime('now') WHERE order_id=?").run(state,reference,req.user.id,l.order_id);
+    return {ok:true,state};
   }));
 
   // Merchants
@@ -547,6 +749,7 @@ function createApp(db) {
     return db.prepare('SELECT * FROM merchants WHERE id = ?').get(r.lastInsertRowid);
   }));
   admin.patch('/merchants/:id', h((req) => {
+    if(db.prepare('SELECT 1 FROM special_requests WHERE pickup_merchant_id=?').get(req.params.id))fail(403,'Internal pickup is not a marketplace store');
     const f = merchantFields(req.body || {}, true);
     const keys = Object.keys(f);
     if (!keys.length) fail(400, 'Nothing to update');
@@ -566,6 +769,7 @@ function createApp(db) {
     return out;
   };
   admin.post('/merchants/:id/products', h((req) => {
+    if(db.prepare('SELECT 1 FROM special_requests WHERE pickup_merchant_id=?').get(req.params.id))fail(403,'Internal pickup is not a marketplace store');
     if (!db.prepare('SELECT 1 FROM merchants WHERE id = ?').get(req.params.id)) fail(404, 'Store not found');
     const f = productFields(req.body || {}, false);
     const r = db.prepare('INSERT INTO products (merchant_id, name, description, price) VALUES (?, ?, ?, ?)')
@@ -702,6 +906,7 @@ function createApp(db) {
     tx(() => {
       db.prepare(`UPDATE orders SET status = 'cancelled', cancel_reason = ?, updated_at = datetime('now') WHERE id = ?`).run(reason, o.id);
       addEvent(o.id, 'cancelled', reason, req.user.id);
+      db.prepare("UPDATE settlement_ledger SET state='refund_required',updated_at=datetime('now') WHERE order_id=? AND state='held'").run(o.id);
     });
     broadcastOrder(o.id);
     return viewFor(req.user, loadOrder(o.id));
@@ -717,7 +922,7 @@ function createApp(db) {
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, _req, res, _next) => {
-    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof HttpError || [502,503].includes(err.status)) return res.status(err.status).json({ error: err.message });
     if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON' });
     console.error(err);
     res.status(500).json({ error: 'Something went wrong on our side' });

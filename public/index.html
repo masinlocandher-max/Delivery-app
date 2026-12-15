@@ -2,48 +2,18 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Hatid — Delivery, done right</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#061A46">
+  <title>PAHALIW | Masinloc Connect</title>
+  <link rel="canonical" href="https://pahaliw.masinloc-zambales.com/">
+  <link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
+  <link rel="icon" href="/assets/brand/masinloc-connect-icon.png">
+  <link rel="stylesheet" href="/assets/css/tokens.css">
   <link rel="stylesheet" href="/assets/css/app.css">
+  <script src="/vendor/leaflet/leaflet.js" defer></script>
 </head>
-<body>
-  <main class="landing">
-    <a class="brand" href="/"><span class="brand-mark">h</span>hatid</a>
-    <section class="landing-hero">
-      <h1>Delivery that keeps its word.</h1>
-      <p>One platform, four apps. Customers order and track in real time, stores prepare with a clear queue, riders get clear jobs and fair pay, and the ops team sees everything as it happens.</p>
-    </section>
-    <section class="portals">
-      <a class="portal" href="/customer/">
-        <span class="ico">🛍️</span>
-        <h2>Customer app</h2>
-        <p class="muted">Browse stores, check out with COD or e-wallet, and watch your rider move on the map.</p>
-        <p class="faint">Demo: <code>customer@hatid.app</code></p>
-        <span class="go">Open customer app →</span>
-      </a>
-      <a class="portal" href="/rider/">
-        <span class="ico">🛵</span>
-        <h2>Rider app</h2>
-        <p class="muted">Go online, accept jobs, update each step, share live location and track earnings.</p>
-        <p class="faint">Demo: <code>rider@hatid.app</code></p>
-        <span class="go">Open rider app →</span>
-      </a>
-      <a class="portal" href="/admin/">
-        <span class="ico">📊</span>
-        <h2>Admin console</h2>
-        <p class="muted">Live dispatch board, rider approvals, store and menu management, pricing rules.</p>
-        <p class="faint">Demo: <code>admin@hatid.app</code></p>
-        <span class="go">Open admin console →</span>
-      </a>
-      <a class="portal" href="/merchant/">
-        <span class="ico">🏪</span>
-        <h2>Business owner app</h2>
-        <p class="muted">Get new orders with a sound, accept or decline, mark them ready, and manage your menu and hours.</p>
-        <p class="faint">Demo: <code>store@hatid.app</code></p>
-        <span class="go">Open business app →</span>
-      </a>
-    </section>
-    <p class="faint">All demo accounts use the password <code>password123</code>.</p>
-  </main>
+<body class="customer-page">
+  <div id="app" aria-live="polite"></div>
+  <script type="module" src="/assets/js/customer.js"></script>
 </body>
 </html>

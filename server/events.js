@@ -9,10 +9,12 @@ function subscribe(req, res, user) {
     'X-Accel-Buffering': 'no',
   });
   res.write(`event: hello\ndata: ${JSON.stringify({ userId: user.id, role: user.role })}\n\n`);
-  const client = { res, userId: user.id, role: user.role };
+  const client = { res, userId: user.id, role: user.status === 'active' ? user.role : 'pending' };
   clients.add(client);
   const ping = setInterval(() => res.write(': ping\n\n'), 25000);
-  req.on('close', () => {
+  const expiry = setTimeout(()=>res.end(), 5*60*1000);
+  res.on('close', () => {
+    clearTimeout(expiry);
     clearInterval(ping);
     clients.delete(client);
   });
@@ -29,9 +31,11 @@ const toUsers = (ids, event, data) => {
 };
 const toRole = (role, event, data) => send((c) => c.role === role, event, data);
 
+function closeUser(id) { for (const c of clients) if(c.userId===id)c.res.end(); }
+
 function closeAll() {
   for (const c of clients) c.res.end();
   clients.clear();
 }
 
-module.exports = { subscribe, toUsers, toRole, closeAll };
+module.exports = { subscribe, toUsers, toRole, closeAll, closeUser };
