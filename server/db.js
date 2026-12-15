@@ -117,6 +117,18 @@ function migrate(db) {
     amount INTEGER NOT NULL, order_id INTEGER UNIQUE REFERENCES orders(id),
     payment_id TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','paid','expired')), created_at TEXT NOT NULL DEFAULT(datetime('now'))
   );
+  CREATE TABLE IF NOT EXISTS special_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL CHECK(kind IN ('buy','pickup')), pickup_name TEXT NOT NULL, pickup_address TEXT NOT NULL,
+    dropoff_address TEXT NOT NULL, instructions TEXT NOT NULL, budget INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'requested' CHECK(state IN ('requested','quoted','checkout','paid','declined','cancelled')),
+    purchase_amount INTEGER, delivery_fee INTEGER, rider_earning INTEGER, distance_km REAL,
+    pickup_lat REAL,pickup_lng REAL,dropoff_lat REAL,dropoff_lng REAL, quote_note TEXT, quoted_by INTEGER REFERENCES users(id),
+    quote_expires_at TEXT, checkout_reference TEXT UNIQUE REFERENCES prepaid_checkouts(reference),
+    order_id INTEGER UNIQUE REFERENCES orders(id),pickup_merchant_id INTEGER UNIQUE REFERENCES merchants(id),
+    created_at TEXT NOT NULL DEFAULT(datetime('now')),updated_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_special_customer ON special_requests(customer_id,state);
   CREATE TABLE IF NOT EXISTS customer_consents(user_id INTEGER NOT NULL REFERENCES users(id),policy_version TEXT NOT NULL,accepted_at TEXT NOT NULL DEFAULT(datetime('now')),PRIMARY KEY(user_id,policy_version));
   CREATE TABLE IF NOT EXISTS verification_reviews(
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), reviewer_id INTEGER NOT NULL REFERENCES users(id),

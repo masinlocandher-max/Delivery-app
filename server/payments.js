@@ -22,7 +22,7 @@ async function create(reference,amount){
   const {origin}=settings();
   const returnUrl=origin+'/customer/?checkout='+encodeURIComponent(reference);
   const types=(process.env.PAYMONGO_METHODS||'qrph').split(',').map(s=>s.trim()).filter(Boolean);
-  return request('/v2/checkout_sessions',{data:{attributes:{line_items:[{name:'Hatid order '+reference,amount,currency:'PHP',quantity:1}],payment_method_types:types,reference_number:reference,success_url:returnUrl,cancel_url:returnUrl}}},reference);
+  return request('/v2/checkout_sessions',{data:{attributes:{line_items:[{name:'Pahaliw order '+reference,amount,currency:'PHP',quantity:1}],payment_method_types:types,reference_number:reference,success_url:returnUrl,cancel_url:returnUrl}}},reference);
 }
 async function retrieve(id){return request('/v1/checkout_sessions/'+encodeURIComponent(id));}
 function paid(session,checkout){

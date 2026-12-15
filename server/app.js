@@ -103,6 +103,7 @@ function createApp(db) {
       LEFT JOIN riders rd ON rd.user_id = o.rider_id
       WHERE o.id = ?`).get(id);
     if (!o) return null;
+    o.special_request=Boolean(db.prepare('SELECT 1 FROM special_requests WHERE order_id=?').get(id));
     o.items = db.prepare('SELECT product_id, name, price, qty FROM order_items WHERE order_id = ?').all(id);
     o.events = db.prepare('SELECT status, note, lat, lng, accuracy, created_at FROM order_events WHERE order_id = ? ORDER BY id').all(id);
     return { ...o };
@@ -322,6 +323,50 @@ function createApp(db) {
     return quote(getSettings(), m, lat, lng);
   }));
 
+  // Off-marketplace requests: staff confirms feasibility, locations and costs before any payment.
+  api.post('/special-requests',requireRole('customer'),h(req=>{
+    if(process.env.HATID_ACCEPT_SPECIAL_REQUESTS!=='1')fail(503,'Special requests are not open yet');
+    const b=req.body||{};
+    if(!['buy','pickup'].includes(b.kind))fail(400,'Choose a request type');
+    if(b.confirm_allowed!==true)fail(400,'Confirm that the request involves permitted goods');
+    const pending=db.prepare("SELECT COUNT(*) AS n FROM special_requests WHERE customer_id=? AND state IN ('requested','quoted','checkout')").get(req.user.id).n;
+    if(pending>=5)fail(409,'You already have five open requests');
+    const pickup=str(b.pickup_name,'Store or pickup name',{min:2,max:100});
+    const pickupAddress=str(b.pickup_address,'Pickup address',{min:5,max:200});
+    const dropoff=str(b.dropoff_address,'Delivery address',{min:5,max:200});
+    const instructions=str(b.instructions,'Instructions',{min:5,max:1200});
+    const budget=b.kind==='buy'?num(b.budget,'Maximum purchase budget',{min:100,max:1000000,int:true}):0;
+    const id=db.prepare('INSERT INTO special_requests(customer_id,kind,pickup_name,pickup_address,dropoff_address,instructions,budget) VALUES(?,?,?,?,?,?,?)').run(req.user.id,b.kind,pickup,pickupAddress,dropoff,instructions,budget).lastInsertRowid;
+    events.toRole('admin','special_request',{id:Number(id)});
+    return db.prepare('SELECT * FROM special_requests WHERE id=?').get(id);
+  }));
+  api.get('/special-requests',requireRole('customer'),h(req=>db.prepare('SELECT * FROM special_requests WHERE customer_id=? ORDER BY id DESC LIMIT 100').all(req.user.id)));
+  api.post('/special-requests/:id/cancel',requireRole('customer'),h(req=>{
+    const r=db.prepare("UPDATE special_requests SET state='cancelled',updated_at=datetime('now') WHERE id=? AND customer_id=? AND state IN ('requested','quoted')").run(req.params.id,req.user.id);
+    if(!r.changes)fail(409,'Request cannot be cancelled here');
+    return {ok:true};
+  }));
+  api.post('/special-requests/:id/pay',requireRole('customer'),async(req,res,next)=>{try{
+    if(process.env.HATID_ACCEPT_SPECIAL_REQUESTS!=='1'||process.env.HATID_ACCEPT_ORDERS!=='1')fail(503,'Special request payment is closed');
+    payments.settings();
+    const r=db.prepare("SELECT *,quote_expires_at>datetime('now') AS valid FROM special_requests WHERE id=? AND customer_id=?").get(req.params.id,req.user.id);
+    if(!r)fail(404,'Request not found');
+    if(r.state!=='quoted'||!r.valid)fail(409,'An active quote is required');
+    if(db.prepare("SELECT 1 FROM prepaid_checkouts WHERE customer_id=? AND state='pending'").get(req.user.id))fail(409,'Resolve your pending payment first');
+    const reference='PH-'+crypto.randomBytes(12).toString('hex');
+    const amount=r.purchase_amount+r.delivery_fee;
+    const snapshot={special_request_id:r.id,subtotal:r.purchase_amount,q:{delivery_fee:r.delivery_fee,rider_earning:r.rider_earning,distance_km:r.distance_km},lat:r.dropoff_lat,lng:r.dropoff_lng,address:r.dropoff_address,notes:r.instructions,items:[{id:null,name:r.kind==='buy'?'Special purchase (quoted)':'Special pickup',price:r.purchase_amount,qty:1}]};
+    tx(()=>{
+      db.prepare('INSERT INTO prepaid_checkouts(reference,customer_id,snapshot,amount) VALUES(?,?,?,?)').run(reference,req.user.id,JSON.stringify(snapshot),amount);
+      db.prepare("UPDATE special_requests SET state='checkout',checkout_reference=?,updated_at=datetime('now') WHERE id=?").run(reference,r.id);
+    });
+    const session=await payments.create(reference,amount);
+    const url=new URL(session.attributes.checkout_url);
+    if(url.origin!=='https://checkout.paymongo.com'||!/^cs_[A-Za-z0-9]+$/.test(session.id))fail(502,'Unexpected payment checkout response');
+    db.prepare('UPDATE prepaid_checkouts SET session_id=?,checkout_url=? WHERE reference=?').run(session.id,url.href,reference);
+    res.json({reference,checkout_url:url.href});
+  }catch(e){next(e);}});
+
   api.post('/orders', requireRole('customer'), async (req,res,next) => { try {
     const b = req.body || {};
     const m = db.prepare('SELECT * FROM merchants WHERE id = ? AND active = 1').get(b.merchant_id);
@@ -371,13 +416,21 @@ function createApp(db) {
       const row=db.prepare('SELECT * FROM prepaid_checkouts WHERE reference=?').get(checkout.reference);
       if(row.order_id)return row.order_id;
       const s=JSON.parse(row.snapshot);
+      let special;
+      if(s.special_request_id){
+        special=db.prepare("SELECT * FROM special_requests WHERE id=? AND checkout_reference=? AND state='checkout'").get(s.special_request_id,row.reference);
+        if(!special)fail(409,'Special request needs reconciliation');
+        const pickup=db.prepare("INSERT INTO merchants(name,category,emoji,address,lat,lng,prep_minutes,active) VALUES(?,'Internal special pickup','📦',?,?,?,0,0)").run(special.pickup_name,special.pickup_address,special.pickup_lat,special.pickup_lng);
+        s.merchant_id=Number(pickup.lastInsertRowid);
+      }
       const o=db.prepare("INSERT INTO orders(code,customer_id,merchant_id,subtotal,delivery_fee,total,rider_earning,distance_km,payment_method,address,lat,lng,notes) VALUES (?,?,?,?,?,?,?,?,'ewallet',?,?,?,?)").run(row.reference,row.customer_id,s.merchant_id,s.subtotal,s.q.delivery_fee,row.amount,s.q.rider_earning,s.q.distance_km,s.address,s.lat,s.lng,s.notes);
       const oid=Number(o.lastInsertRowid);
       const add=db.prepare('INSERT INTO order_items(order_id,product_id,name,price,qty) VALUES (?,?,?,?,?)');
       for(const p of s.items)add.run(oid,p.id,p.name,p.price,p.qty);
       db.prepare("UPDATE prepaid_checkouts SET order_id=?,payment_id=?,state='paid' WHERE reference=?").run(oid,paymentId,row.reference);
       db.prepare('INSERT INTO settlement_ledger(order_id,payment_id,gross,merchant_due,rider_due,platform_gross) VALUES (?,?,?,?,?,?)').run(oid,paymentId,row.amount,s.subtotal,s.q.rider_earning,s.q.delivery_fee-s.q.rider_earning);
-      addEvent(oid,'placed','Verified online payment received',row.customer_id);
+      if(special)db.prepare("UPDATE special_requests SET state='paid',order_id=?,pickup_merchant_id=?,updated_at=datetime('now') WHERE id=?").run(oid,s.merchant_id,special.id);
+      addEvent(oid,'placed',special?'Verified special request payment received':'Verified online payment received',row.customer_id);
       created=true;return oid;
     });
     if(created)broadcastOrder(id);
@@ -396,7 +449,10 @@ function createApp(db) {
     const order=finalizeCheckout(c,session);
     if(order)return res.json({status:'paid',order});
     if(session.attributes?.status==='expired'){
-      db.prepare("UPDATE prepaid_checkouts SET state='expired' WHERE reference=? AND order_id IS NULL").run(c.reference);
+      tx(()=>{
+        db.prepare("UPDATE prepaid_checkouts SET state='expired' WHERE reference=? AND order_id IS NULL").run(c.reference);
+        db.prepare("UPDATE special_requests SET state='quoted',checkout_reference=NULL,updated_at=datetime('now') WHERE checkout_reference=? AND state='checkout'").run(c.reference);
+      });
       return res.json({status:'expired'});
     }
     res.json({status:'pending',checkout_url:c.checkout_url});
@@ -560,6 +616,26 @@ function createApp(db) {
   // ---------- admin ----------
   const admin = express.Router();
   admin.use(requireRole('admin'));
+  admin.get('/special-requests',h(()=>db.prepare("SELECT s.*,u.name AS customer_name FROM special_requests s JOIN users u ON u.id=s.customer_id ORDER BY CASE s.state WHEN 'requested' THEN 0 WHEN 'quoted' THEN 1 ELSE 2 END,s.id DESC LIMIT 200").all()));
+  admin.post('/special-requests/:id/quote',h(req=>{
+    const r=db.prepare("SELECT * FROM special_requests WHERE id=?").get(req.params.id);
+    if(!r||!['requested','quoted'].includes(r.state))fail(409,'Request is not available for quotation');
+    const b=req.body||{};
+    if(b.confirm_review!==true)fail(400,'Confirm pickup, permitted goods, supplier availability and purchase funding');
+    const [pl,pn]=coords(b.pickup_lat,b.pickup_lng),[dl,dn]=coords(b.dropoff_lat,b.dropoff_lng);
+    const q=quote(getSettings(),{lat:pl,lng:pn,prep_minutes:0},dl,dn);
+    if(!q.serviceable)fail(400,'Outside delivery service area');
+    const amount=r.kind==='buy'?num(b.purchase_amount,'Purchase amount',{min:100,max:r.budget,int:true}):0;
+    const note=str(b.quote_note,'Quote details',{min:5,max:500});
+    db.prepare("UPDATE special_requests SET state='quoted',purchase_amount=?,delivery_fee=?,rider_earning=?,distance_km=?,pickup_lat=?,pickup_lng=?,dropoff_lat=?,dropoff_lng=?,quote_note=?,quoted_by=?,quote_expires_at=datetime('now','+30 minutes'),updated_at=datetime('now') WHERE id=?").run(amount,q.delivery_fee,q.rider_earning,q.distance_km,pl,pn,dl,dn,note,req.user.id,r.id);
+    return db.prepare('SELECT * FROM special_requests WHERE id=?').get(r.id);
+  }));
+  admin.post('/special-requests/:id/decline',h(req=>{
+    const note=str(req.body?.reason,'Reason',{min:3,max:500});
+    const r=db.prepare("UPDATE special_requests SET state='declined',quote_note=?,updated_at=datetime('now') WHERE id=? AND state IN ('requested','quoted')").run(note,req.params.id);
+    if(!r.changes)fail(409,'Request cannot be declined');
+    return {ok:true};
+  }));
 
   admin.get('/stats', h(() => {
     const today = "date(created_at, '+8 hours') = date('now', '+8 hours')"; // Manila time
@@ -673,6 +749,7 @@ function createApp(db) {
     return db.prepare('SELECT * FROM merchants WHERE id = ?').get(r.lastInsertRowid);
   }));
   admin.patch('/merchants/:id', h((req) => {
+    if(db.prepare('SELECT 1 FROM special_requests WHERE pickup_merchant_id=?').get(req.params.id))fail(403,'Internal pickup is not a marketplace store');
     const f = merchantFields(req.body || {}, true);
     const keys = Object.keys(f);
     if (!keys.length) fail(400, 'Nothing to update');
@@ -692,6 +769,7 @@ function createApp(db) {
     return out;
   };
   admin.post('/merchants/:id/products', h((req) => {
+    if(db.prepare('SELECT 1 FROM special_requests WHERE pickup_merchant_id=?').get(req.params.id))fail(403,'Internal pickup is not a marketplace store');
     if (!db.prepare('SELECT 1 FROM merchants WHERE id = ?').get(req.params.id)) fail(404, 'Store not found');
     const f = productFields(req.body || {}, false);
     const r = db.prepare('INSERT INTO products (merchant_id, name, description, price) VALUES (?, ?, ?, ?)')

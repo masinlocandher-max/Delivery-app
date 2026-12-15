@@ -2,6 +2,7 @@ process.env.DB_PATH = ':memory:';
 process.env.APP_SECRET = 'test-secret';
 process.env.SEED = '1';
 process.env.HATID_ACCEPT_ORDERS='1';
+process.env.HATID_ACCEPT_SPECIAL_REQUESTS='1';
 process.env.PAYMONGO_SECRET_KEY='sk_test_mock';
 process.env.PAYMONGO_WEBHOOK_SECRET='test-webhook';
 process.env.PUBLIC_URL='https://hatid.example';
@@ -372,4 +373,28 @@ test('guest can browse active catalog but cannot access orders or order without 
   const body={name:'Guest Example',email:'guest-consent@example.com',phone:'09171234567',password:'examplepass'};
   assert.equal((await rawCall('POST','/auth/register',{body})).status,400);
   assert.equal((await rawCall('POST','/auth/register',{body:{...body,accepted_terms:true}})).status,200);
+});
+
+test('special request requires account, staff quote, budget and verified payment before dispatch',async()=>{
+  const token=await login('customer@hatid.app'),admin=await login('admin@hatid.app'),rider=await login('rider@hatid.app');
+  const body={kind:'buy',pickup_name:'Unlisted test store',pickup_address:'Test pickup address',dropoff_address:'Test delivery address',instructions:'Buy two permitted household items',budget:20000,confirm_allowed:true};
+  assert.equal((await rawCall('POST','/special-requests',{body})).status,401);
+  const r=await rawCall('POST','/special-requests',{token,body});assert.equal(r.status,200);
+  const id=r.body.id;
+  assert.equal((await rawCall('POST','/special-requests/'+id+'/pay',{token})).status,409);
+  const q={pickup_lat:14.558,pickup_lng:121.021,dropoff_lat:14.56,dropoff_lng:121.022,purchase_amount:15000,quote_note:'Confirmed supplier and funding',confirm_review:true};
+  assert.equal((await rawCall('POST','/admin/special-requests/'+id+'/quote',{token,body:q})).status,403);
+  assert.equal((await rawCall('POST','/admin/special-requests/'+id+'/quote',{token:admin,body:{...q,purchase_amount:30000}})).status,400);
+  const quoted=await rawCall('POST','/admin/special-requests/'+id+'/quote',{token:admin,body:q});assert.equal(quoted.status,200);
+  paid=false;
+  const p=await rawCall('POST','/special-requests/'+id+'/pay',{token});assert.equal(p.status,200);
+  assert.equal((await rawCall('POST','/checkout/'+p.body.reference+'/verify',{token})).body.status,'pending');
+  assert.ok(!(await rawCall('GET','/rider/jobs',{token:rider})).body.some(o=>o.code===p.body.reference));
+  paid=true;
+  const result=await rawCall('POST','/checkout/'+p.body.reference+'/verify',{token});assert.equal(result.body.status,'paid');
+  assert.equal(result.body.order.special_request,true);
+  assert.equal(result.body.order.total,quoted.body.purchase_amount+quoted.body.delivery_fee);
+  const repeat=await rawCall('POST','/checkout/'+p.body.reference+'/verify',{token});assert.equal(repeat.body.order.id,result.body.order.id);
+  assert.ok(!(await rawCall('GET','/catalog/merchants')).body.some(m=>m.id===result.body.order.merchant_id));
+  assert.equal((await rawCall('PATCH','/admin/merchants/'+result.body.order.merchant_id,{token:admin,body:{active:true}})).status,403);
 });
