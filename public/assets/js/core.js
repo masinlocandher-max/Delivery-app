@@ -31,9 +31,15 @@ export function createApi(session, onUnauthorized) {
 export function connectEvents(session, handlers) {
   let es;
   let closed = false;
-  const open = () => {
+  const open = async () => {
     if (closed || !session.token) return;
-    es = new EventSource(`/api/events?token=${encodeURIComponent(session.token)}`);
+    try {
+      const response=await fetch('/api/events/ticket',{method:'POST',headers:{Authorization:'Bearer '+session.token}});
+      if(!response.ok)throw new Error('Live updates unavailable');
+      const {ticket}=await response.json();
+      if(closed)return;
+      es=new EventSource('/api/events?ticket='+encodeURIComponent(ticket));
+    } catch {if(!closed)setTimeout(open,5000);return;}
     for (const [name, fn] of Object.entries(handlers)) {
       es.addEventListener(name, (e) => fn(JSON.parse(e.data)));
     }

@@ -2,7 +2,7 @@ const crypto = require('node:crypto');
 function settings() {
   const key=process.env.PAYMONGO_SECRET_KEY;
   const live=process.env.NODE_ENV==='production';
-  if(process.env.HATID_ACCEPT_ORDERS!=='1' || !key || (live && !key.startsWith('sk_live_')) || !process.env.PAYMONGO_WEBHOOK_SECRET || !process.env.PUBLIC_URL) throw Object.assign(new Error('Online ordering is not open yet'),{status:503});
+  if(!key || (live && !key.startsWith('sk_live_')) || !process.env.PAYMONGO_WEBHOOK_SECRET || !process.env.PUBLIC_URL) throw Object.assign(new Error('Online ordering is not open yet'),{status:503});
   const origin=new URL(process.env.PUBLIC_URL);
   if(live && origin.protocol!=='https:') throw Object.assign(new Error('Secure checkout is unavailable'),{status:503});
   return {key,live,origin:origin.origin};
@@ -18,6 +18,7 @@ async function request(path,body,reference) {
   return (await res.json()).data;
 }
 async function create(reference,amount){
+  if(process.env.HATID_ACCEPT_ORDERS!=='1')throw Object.assign(new Error('Online ordering is closed'),{status:503});
   const {origin}=settings();
   const returnUrl=origin+'/customer/?checkout='+encodeURIComponent(reference);
   const types=(process.env.PAYMONGO_METHODS||'qrph').split(',').map(s=>s.trim()).filter(Boolean);

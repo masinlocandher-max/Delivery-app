@@ -1,5 +1,24 @@
 process.env.DB_PATH = ':memory:';
 process.env.APP_SECRET = 'test-secret';
+process.env.SEED = '1';
+process.env.HATID_ACCEPT_ORDERS='1';
+process.env.PAYMONGO_SECRET_KEY='sk_test_mock';
+process.env.PAYMONGO_WEBHOOK_SECRET='test-webhook';
+process.env.PUBLIC_URL='https://hatid.example';
+const nativeFetch=global.fetch;
+const checkouts=new Map();
+let paid=true;
+global.fetch=async(url,options)=>{
+  if(!String(url).startsWith('https://api.paymongo.com/'))return nativeFetch(url,options);
+  if(options.method==='POST'){
+    const a=JSON.parse(options.body).data.attributes,id='cs_Mock'+(checkouts.size+1);
+    const attributes={reference_number:a.reference_number,checkout_url:'https://checkout.paymongo.com/'+id,livemode:false,payments:[]};
+    checkouts.set(id,{id,attributes,amount:a.line_items[0].amount});
+    return Response.json({data:{id,attributes}});
+  }
+  const c=checkouts.get(String(url).split('/').pop());
+  return Response.json({data:{id:c.id,attributes:{...c.attributes,payments:paid?[{id:'pay_'+c.id,attributes:{status:'paid',amount:c.amount,currency:'PHP',livemode:false}}]:[]}}});
+};
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -15,13 +34,24 @@ test.before(async () => {
 });
 test.after(() => { server.closeAllConnections?.(); server.close(); });
 
-async function call(method, path, { token, body } = {}) {
+async function rawCall(method, path, { token, body } = {}) {
   const res = await fetch(base + path, {
     method,
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: res.status, body: await res.json() };
+}
+async function call(method,path,args={}){
+  if(method==='POST'&&path==='/orders'){
+    const r=await rawCall(method,path,{...args,body:{...args.body,payment_method:'ewallet'}});
+    if(r.status!==200)return r;
+    const verified=await rawCall('POST','/checkout/'+r.body.reference+'/verify',{token:args.token});
+    assert.equal(verified.body.status,'paid',JSON.stringify(verified.body));
+    return {status:verified.status,body:verified.body.order};
+  }
+  if(method==='PATCH'&&path.startsWith('/admin/users/')&&args.body?.status==='active')args={...args,body:{...args.body,verification_reference:'TEST-REVIEW'}};
+  return rawCall(method,path,args);
 }
 const login = async (email) => (await call('POST', '/auth/login', { body: { email, password: 'password123' } })).body.token;
 
@@ -44,7 +74,7 @@ test('full delivery lifecycle: order → accept → pick up → deliver → rate
   // Client-supplied price is ignored.
   const placed = await call('POST', '/orders', {
     token: cust,
-    body: { merchant_id: m.id, lat: 14.5580, lng: 121.0210, address: '12 Paseo de Roxas, Makati', payment_method: 'cod',
+    body: { merchant_id: m.id, lat: 14.5580, lng: 121.0210, address: '12 Paseo de Roxas, Makati', payment_method: 'ewallet',
       items: [{ product_id: p.id, qty: 2, price: 1 }] },
   });
   assert.equal(placed.status, 200, JSON.stringify(placed.body));
@@ -304,4 +334,27 @@ test('going online does not count as a GPS fix; missing accuracy stays unknown',
   row = (await call('GET', '/admin/users?role=rider', { token: admin })).body.find((u) => u.id === reg.user.id);
   assert.ok(row.last_seen);
   assert.equal(row.accuracy, null);
+});
+
+test('COD rejected and unpaid checkout never appears in dispatch; verification is idempotent',async()=>{
+  const token=await login('customer@hatid.app');
+  const rider=await login('rider@hatid.app');
+  const body={merchant_id:1,lat:14.557,lng:121.018,address:'Test address, Makati',items:[{product_id:1,qty:1}]};
+  const cod=await rawCall('POST','/orders',{token,body:{...body,payment_method:'cod'}});
+  assert.equal(cod.status,400);
+  paid=false;
+  const c=await rawCall('POST','/orders',{token,body:{...body,payment_method:'ewallet'}});
+  assert.equal(c.status,200);
+  const pending=await rawCall('POST','/checkout/'+c.body.reference+'/verify',{token});
+  assert.equal(pending.body.status,'pending');
+  const jobs=(await rawCall('GET','/rider/jobs',{token:rider})).body;
+  assert.ok(!jobs.some(o=>o.code===c.body.reference));
+  paid=true;
+  const first=await rawCall('POST','/checkout/'+c.body.reference+'/verify',{token});
+  const second=await rawCall('POST','/checkout/'+c.body.reference+'/verify',{token});
+  assert.equal(first.body.status,'paid');
+  assert.equal(first.body.order.id,second.body.order.id);
+  const listed=(await rawCall('GET','/rider/jobs',{token:rider})).body.find(o=>o.id===first.body.order.id);
+  assert.equal(listed.address,undefined);
+  assert.equal(listed.lat,undefined);
 });

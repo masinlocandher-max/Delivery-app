@@ -35,13 +35,14 @@ function createApp(db) {
     next();
   });
   const attempts=new Map();
+  const tickets=new Map();
   function limitAuth(req,res,next){
     const now=Date.now();
     for(const [k,v] of attempts)if(v.until<=now)attempts.delete(k);
     const key=req.ip,a=attempts.get(key)||{count:0,until:now+600000};
     if(attempts.size>=10000&&!attempts.has(key))return next(new HttpError(429,'Try again later'));
     a.count++;attempts.set(key,a);
-    if(a.count>30){res.set('Retry-After','600');return next(new HttpError(429,'Too many attempts'));}
+    if(a.count>60){res.set('Retry-After','600');return next(new HttpError(429,'Too many attempts'));}
     next();
   }
 
@@ -165,7 +166,7 @@ function createApp(db) {
   // ---------- auth middleware ----------
   function authenticate(req, _res, next) {
     const header = req.get('authorization') || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : req.query.token;
+    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
     const data = readToken(token);
     if (data) {
       const u = db.prepare('SELECT * FROM users WHERE id = ?').get(data.uid);
@@ -256,8 +257,22 @@ function createApp(db) {
     return out;
   }));
 
-  api.get('/events', (req, _res, next) => { req.allowPending = true; next(); }, requireRole(), (req, res) => {
-    events.subscribe(req, res, req.user);
+  api.post('/events/ticket',(req,_res,next)=>{req.allowPending=true;next();},requireRole(),h(req=>{
+    const now=Date.now();
+    for(const [k,v] of tickets)if(v.until<=now)tickets.delete(k);
+    if(tickets.size>=10000)fail(503,'Live updates busy');
+    const ticket=crypto.randomBytes(32).toString('hex');
+    tickets.set(ticket,{id:req.user.id,until:now+30000});
+    return {ticket};
+  }));
+  api.get('/events',(req,res,next)=>{
+    const ticket=typeof req.query.ticket==='string'?req.query.ticket:'';
+    const t=tickets.get(ticket);
+    tickets.delete(ticket);
+    if(!t||t.until<=Date.now())return next(new HttpError(401,'Live update ticket expired'));
+    const user=db.prepare('SELECT * FROM users WHERE id=?').get(t.id);
+    if(!user||user.status==='suspended')return next(new HttpError(403,'Account unavailable'));
+    events.subscribe(req,res,user);
   });
 
   // ---------- catalog ----------
@@ -292,6 +307,7 @@ function createApp(db) {
     const address = str(b.address, 'Delivery address', { min: 5, max: 200 });
     const notes = str(b.notes, 'Notes', { optional: true, max: 300 });
     if (b.payment_method !== 'ewallet') fail(400,'Prepaid online payment is required; COD is unavailable');
+    if(process.env.HATID_ACCEPT_ORDERS!=='1')fail(503,'Online ordering is closed');
     payments.settings();
     if (!Array.isArray(b.items) || b.items.length === 0) fail(400, 'Your cart is empty');
     if (b.items.length > 50) fail(400, 'Too many items');
@@ -337,6 +353,7 @@ function createApp(db) {
       const add=db.prepare('INSERT INTO order_items(order_id,product_id,name,price,qty) VALUES (?,?,?,?,?)');
       for(const p of s.items)add.run(oid,p.id,p.name,p.price,p.qty);
       db.prepare("UPDATE prepaid_checkouts SET order_id=?,payment_id=?,state='paid' WHERE reference=?").run(oid,paymentId,row.reference);
+      db.prepare('INSERT INTO settlement_ledger(order_id,payment_id,gross,merchant_due,rider_due,platform_gross) VALUES (?,?,?,?,?,?)').run(oid,paymentId,row.amount,s.subtotal,s.q.rider_earning,s.q.delivery_fee-s.q.rider_earning);
       addEvent(oid,'placed','Verified online payment received',row.customer_id);
       created=true;return oid;
     });
@@ -427,6 +444,7 @@ function createApp(db) {
     tx(() => {
       db.prepare('UPDATE orders SET status = \'cancelled\', cancel_reason = ?, updated_at = datetime(\'now\') WHERE id = ?').run(reason, o.id);
       addEvent(o.id, 'cancelled', reason, req.user.id);
+      db.prepare("UPDATE settlement_ledger SET state='refund_required',updated_at=datetime('now') WHERE order_id=? AND state='held'").run(o.id);
     });
     broadcastOrder(o.id);
     return loadOrder(o.id);
@@ -497,6 +515,7 @@ function createApp(db) {
       const fix = readFix(req.body);
       saveRiderFix(req.user.id, fix);
       addEvent(o.id, next, null, req.user.id, fix);
+      if(next==='delivered')db.prepare("UPDATE settlement_ledger SET state='payable',updated_at=datetime('now') WHERE order_id=? AND state='held'").run(o.id);
     });
     broadcastOrder(o.id);
     return loadOrder(o.id);
@@ -564,7 +583,13 @@ function createApp(db) {
     if (u.id === req.user.id) fail(400, 'You cannot change your own status');
     const status = req.body?.status;
     if (!['active', 'suspended'].includes(status)) fail(400, 'Status must be active or suspended');
-    db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, u.id);
+    if(status==='active' && ['rider','merchant'].includes(u.role)){
+      const reference=str(req.body?.verification_reference,'Verification record reference',{min:5,max:160});
+      tx(()=>{
+        db.prepare('INSERT INTO verification_reviews(user_id,reviewer_id,reference) VALUES(?,?,?)').run(u.id,req.user.id,reference);
+        db.prepare('UPDATE users SET status=? WHERE id=?').run(status,u.id);
+      });
+    }else db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, u.id);
     if (status === 'suspended' && u.role === 'rider') db.prepare('UPDATE riders SET online = 0 WHERE user_id = ?').run(u.id);
     if (u.role === 'merchant') {
       // Approving a new business opens its store; suspending an owner closes it.
@@ -572,6 +597,7 @@ function createApp(db) {
       if (status === 'active' && u.status === 'pending') db.prepare('UPDATE merchants SET active = 1 WHERE owner_id = ?').run(u.id);
     }
     events.toUsers([u.id], 'account', { status });
+    events.closeUser(u.id);
     return { ok: true };
   }));
 
@@ -591,6 +617,16 @@ function createApp(db) {
     });
     broadcastOrder(o.id, { previousRiderId: o.rider_id });
     return loadOrder(o.id);
+  }));
+
+  admin.get('/settlements',h(()=>db.prepare("SELECT l.*,o.code,o.status,o.merchant_id,o.rider_id FROM settlement_ledger l JOIN orders o ON o.id=l.order_id ORDER BY l.order_id DESC LIMIT 500").all()));
+  admin.post('/settlements/:id/reconcile',h(req=>{
+    const l=db.prepare('SELECT * FROM settlement_ledger WHERE order_id=?').get(req.params.id);
+    if(!l||!['payable','refund_required'].includes(l.state))fail(409,'Settlement not available');
+    const reference=str(req.body?.reference,'Verified external transaction reference',{min:5,max:160});
+    const state=l.state==='payable'?'reconciled':'refunded';
+    db.prepare("UPDATE settlement_ledger SET state=?,reconciliation_ref=?,reconciled_by=?,updated_at=datetime('now') WHERE order_id=?").run(state,reference,req.user.id,l.order_id);
+    return {ok:true,state};
   }));
 
   // Merchants
@@ -769,6 +805,7 @@ function createApp(db) {
     tx(() => {
       db.prepare(`UPDATE orders SET status = 'cancelled', cancel_reason = ?, updated_at = datetime('now') WHERE id = ?`).run(reason, o.id);
       addEvent(o.id, 'cancelled', reason, req.user.id);
+      db.prepare("UPDATE settlement_ledger SET state='refund_required',updated_at=datetime('now') WHERE order_id=? AND state='held'").run(o.id);
     });
     broadcastOrder(o.id);
     return viewFor(req.user, loadOrder(o.id));
@@ -784,7 +821,7 @@ function createApp(db) {
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, _req, res, _next) => {
-    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof HttpError || [502,503].includes(err.status)) return res.status(err.status).json({ error: err.message });
     if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON' });
     console.error(err);
     res.status(500).json({ error: 'Something went wrong on our side' });

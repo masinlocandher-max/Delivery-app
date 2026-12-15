@@ -346,7 +346,9 @@ function userTable(users, isRider) {
 
 async function setUserStatus(btn, u, status) {
   if (status === 'suspended' && !confirm(u.role === 'merchant' ? `Suspend ${u.name}? Their store will be closed to customers.` : `Suspend ${u.name}? They will be signed out of the app.`)) return;
-  const r = await busy(btn, () => api(`/admin/users/${u.id}`, { method: 'PATCH', body: { status } }));
+  const verification_reference=status==='active'&&['rider','merchant'].includes(u.role)?prompt('Enter the reference of the completed offline identity, eligibility and document verification. Do not enter ID numbers.'):undefined;
+  if(status==='active'&&['rider','merchant'].includes(u.role)&&!verification_reference)return;
+  const r = await busy(btn, () => api(`/admin/users/${u.id}`, { method: 'PATCH', body: { status,verification_reference } }));
   if (r) { toast(status === 'active' ? `${u.name} is active` : `${u.name} suspended`); render(); }
 }
 

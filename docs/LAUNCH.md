@@ -11,4 +11,4 @@ Use a persistent SQLite volume and a single Node 22.13+ server behind HTTPS. Set
 - Verify merchant/rider documents and contracts manually; require privacy notice, consent, support contact, service rules and local regulatory clearance.
 - Verify GPS on real phones, protect session handling, add monitoring and backups, and run security/functional tests. No launch until these gates pass.
 
-Existing legacy test suite expects COD and must be updated. Do not mistake source changes for a verified deployment.
+API tests now use a mocked payment provider (not real funds). The admin settlements API records external reconciliation references; it does not transfer or refund money. Use GET /api/admin/settlements and POST /api/admin/settlements/:id/reconcile only after externally confirming actual transfers or refunds. Do not mistake source changes for a verified deployment.

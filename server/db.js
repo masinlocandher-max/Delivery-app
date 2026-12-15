@@ -116,7 +116,19 @@ function migrate(db) {
     session_id TEXT UNIQUE, checkout_url TEXT, snapshot TEXT NOT NULL,
     amount INTEGER NOT NULL, order_id INTEGER UNIQUE REFERENCES orders(id),
     payment_id TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','paid','expired')), created_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS verification_reviews(
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), reviewer_id INTEGER NOT NULL REFERENCES users(id),
+    reference TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS settlement_ledger(
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id), payment_id TEXT NOT NULL UNIQUE,
+    gross INTEGER NOT NULL, merchant_due INTEGER NOT NULL, rider_due INTEGER NOT NULL, platform_gross INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'held' CHECK(state IN ('held','payable','refund_required','reconciled','refunded')),
+    reconciliation_ref TEXT, reconciled_by INTEGER REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT(datetime('now'))
   );`);
+  if(!db.prepare('PRAGMA table_info(prepaid_checkouts)').all().some(c=>c.name==='state')) db.exec("ALTER TABLE prepaid_checkouts ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'");
+
 }
 
 // Bring databases created by earlier versions up to the current schema.
