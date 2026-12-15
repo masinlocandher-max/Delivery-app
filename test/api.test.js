@@ -159,3 +159,82 @@ test('orders outside the delivery area are refused', async () => {
   assert.equal(r.status, 400);
   assert.match(r.body.error, /outside our delivery area/);
 });
+
+test('business owner: sees only their orders, must mark ready before rider pickup', async () => {
+  const owner = await login('store@hatid.app');
+  const cust = await login('customer@hatid.app');
+  const rider = await login('rider2@hatid.app');
+
+  const mine = (await call('GET', '/store', { token: owner })).body;
+  assert.match(mine.name, /Lola Nena/);
+
+  const o = (await call('POST', '/orders', {
+    token: cust,
+    body: { merchant_id: mine.id, lat: 14.557, lng: 121.018, address: 'Rufino St, Makati', items: [{ product_id: mine.products[0].id, qty: 1 }] },
+  })).body;
+  assert.equal(o.store_status, 'new');
+
+  const queue = (await call('GET', '/orders?status=placed,accepted', { token: owner })).body;
+  assert.ok(queue.every((x) => x.merchant_id === mine.id), 'owner sees only their store');
+  assert.ok(queue.some((x) => x.id === o.id));
+  assert.equal(queue[0].customer_phone, undefined, 'store does not get customer phone');
+
+  // Other stores' orders and admin routes are off limits.
+  assert.equal((await call('POST', '/orders/1/store-status', { token: owner })).status, 404);
+  assert.equal((await call('GET', '/admin/stats', { token: owner })).status, 403);
+
+  await call('POST', '/rider/status', { token: rider, body: { online: true } });
+  assert.equal((await call('POST', `/orders/${o.id}/accept`, { token: rider })).status, 200);
+  const early = await call('POST', `/orders/${o.id}/advance`, { token: rider });
+  assert.equal(early.status, 400);
+  assert.match(early.body.error, /ready/);
+
+  assert.equal((await call('POST', `/orders/${o.id}/store-status`, { token: owner })).body.store_status, 'preparing');
+  assert.equal((await call('POST', `/orders/${o.id}/store-status`, { token: owner })).body.store_status, 'ready');
+  assert.equal((await call('POST', `/orders/${o.id}/advance`, { token: rider })).body.status, 'picked_up');
+  assert.equal((await call('POST', `/orders/${o.id}/reject`, { token: owner })).status, 400, 'cannot reject after pickup');
+
+  // Owner can manage their own menu but not another store's items.
+  const item = (await call('POST', '/store/products', { token: owner, body: { name: 'Turon', price: 4500 } })).body;
+  assert.equal((await call('PATCH', `/store/products/${item.id}`, { token: owner, body: { available: false } })).body.available, 0);
+  const otherItem = (await call('GET', '/merchants/2', { token: cust })).body.products[0];
+  assert.equal((await call('PATCH', `/store/products/${otherItem.id}`, { token: owner, body: { price: 1 } })).status, 404);
+});
+
+test('business owner can reject a new order; customer sees the reason', async () => {
+  const owner = await login('store@hatid.app');
+  const cust = await login('customer@hatid.app');
+  const mine = (await call('GET', '/store', { token: owner })).body;
+  const o = (await call('POST', '/orders', {
+    token: cust,
+    body: { merchant_id: mine.id, lat: 14.557, lng: 121.018, address: 'Rufino St, Makati', items: [{ product_id: mine.products[1].id, qty: 1 }] },
+  })).body;
+  await call('POST', `/orders/${o.id}/reject`, { token: owner, body: { reason: 'Out of oxtail today' } });
+  const seen = (await call('GET', `/orders/${o.id}`, { token: cust })).body;
+  assert.equal(seen.status, 'cancelled');
+  assert.match(seen.cancel_reason, /Out of oxtail/);
+});
+
+test('new business sign-up stays hidden until an admin approves it', async () => {
+  const reg = await call('POST', '/auth/register', {
+    body: { role: 'merchant', name: 'Liza Cruz', email: 'liza@example.com', phone: '09170002222', password: 'longpassword',
+      store_name: 'Liza’s Lugawan', category: 'Filipino', address: 'Guadalupe, Makati' },
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.body));
+  assert.equal(reg.body.user.status, 'pending');
+  assert.equal((await call('GET', '/store', { token: reg.body.token })).status, 403);
+
+  const cust = await login('customer@hatid.app');
+  const before = (await call('GET', '/merchants', { token: cust })).body;
+  assert.ok(!before.some((m) => m.name === 'Liza’s Lugawan'));
+
+  const admin = await login('admin@hatid.app');
+  const owners = (await call('GET', '/admin/users?role=merchant', { token: admin })).body;
+  const liza = owners.find((u) => u.email === 'liza@example.com');
+  assert.equal(liza.store_name, 'Liza’s Lugawan');
+  await call('PATCH', `/admin/users/${liza.id}`, { token: admin, body: { status: 'active' } });
+
+  const after = (await call('GET', '/merchants', { token: cust })).body;
+  assert.ok(after.some((m) => m.name === 'Liza’s Lugawan'));
+  assert.equal((await call('GET', '/store', { token: reg.body.token })).status, 200);
+});

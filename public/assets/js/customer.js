@@ -374,7 +374,9 @@ function updateTrack({ locationOnly = false } = {}) {
       h('div.row', isActive(o.status) && h('span.dot.live'), h('span.faint', isActive(o.status) ? 'Live' : dateTime(o.created_at))),
       h('h1', STATUS[o.status].label),
       o.status === 'in_transit' && eta && h('div', h('span.faint', 'Arriving in about '), h('span.eta', { id: 'eta' }, eta)),
-      o.status === 'cancelled' && o.cancel_reason && h('p.muted', o.cancel_reason)),
+      o.status === 'cancelled' && o.cancel_reason && h('p.muted', o.cancel_reason),
+      o.merchant_owner_id && ['placed', 'accepted'].includes(o.status) && h('p.muted',
+        { new: `Waiting for ${o.merchant_name} to confirm`, preparing: `${o.merchant_name} is preparing your order`, ready: 'Your order is packed and ready for pickup' }[o.store_status])),
     o.status !== 'cancelled' && h('div.progress', STEPS.slice(1).map((s, i) =>
       h('span', { class: i + 1 <= stepIdx ? 'done' : i === stepIdx ? 'now' : '', title: STATUS[s].short }))),
 

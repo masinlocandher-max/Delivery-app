@@ -238,7 +238,8 @@ function jobCard(o) {
       h('div', h('div.pay', money(o.rider_earning)), h('div.faint', `${o.distance_km} km trip${toStore != null ? ` · ${toStore} km to store` : ''}`)),
       h('span.faint', ago(o.created_at))),
     h('div.route',
-      h('span.ic.a'), h('div', h('b', o.merchant_name), h('div.faint', o.merchant_address)),
+      h('span.ic.a'), h('div', h('b', o.merchant_name), h('div.faint', o.merchant_address),
+        o.merchant_owner_id && o.store_status !== 'new' && h('div.faint', o.store_status === 'ready' ? '✅ Ready for pickup' : '🍳 Being prepared')),
       h('span.line'), h('span'),
       h('span.ic.b'), h('div', h('b', 'Drop-off'), h('div.faint', o.address))),
     h('div.row.between',
@@ -275,6 +276,9 @@ function updateJob(fit = false) {
     if (fit) jobMap.fit(50);
   }
   const next = NEXT_ACTION[o.status];
+  // Stores using the business app must mark the order ready before pickup.
+  const waitingForStore = o.status === 'accepted' && o.merchant_owner_id && o.store_status !== 'ready';
+  const kitchen = { new: 'Store hasn’t accepted yet', preparing: 'Store is preparing the order', ready: 'Ready for pickup' }[o.store_status];
   const stop = toStore
     ? { title: 'Pick up at', name: `${o.merchant_emoji} ${o.merchant_name}`, addr: o.merchant_address, lat: o.merchant_lat, lng: o.merchant_lng }
     : { title: 'Deliver to', name: o.customer_name, addr: o.address, lat: o.lat, lng: o.lng };
@@ -284,6 +288,7 @@ function updateJob(fit = false) {
     h('div.card.stack',
       h('h3', stop.name),
       h('p.muted', stop.addr),
+      toStore && o.merchant_owner_id && h('span.badge', { class: o.store_status === 'ready' ? 'tone-green' : 'tone-amber' }, kitchen),
       !toStore && o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
       h('div.row.wrap',
         h('a.btn.small', { href: mapsLink(stop.lat, stop.lng), target: '_blank', rel: 'noopener' }, '🧭 Navigate'),
@@ -291,6 +296,7 @@ function updateJob(fit = false) {
         h('button.btn.small', { onclick: toggleSimulate }, state.simulate ? '■ Stop simulated GPS' : '▶ Simulate GPS'))),
     next && h('div.stack',
       h('button.btn.primary.block.big', {
+        disabled: waitingForStore,
         onclick: async (e) => {
           if (o.status === 'in_transit' && !confirm(o.payment_method === 'cod' ? `Confirm you collected ${money(o.total)} and handed over the order?` : 'Confirm the order was handed over?')) return;
           const r = await busy(e.target, () => api(`/orders/${o.id}/advance`, { method: 'POST' }));
@@ -307,8 +313,8 @@ function updateJob(fit = false) {
             updateJob(true);
           }
         },
-      }, next.label),
-      h('p.faint', { style: { textAlign: 'center' } }, next.hint)),
+      }, waitingForStore ? 'Waiting for the store…' : next.label),
+      h('p.faint', { style: { textAlign: 'center' } }, waitingForStore ? 'This unlocks as soon as the store marks the order ready.' : next.hint)),
     h('div.card.stack',
       h('div.row.between', h('h4', 'Order items'), h('span.faint', `${o.items.reduce((s, i) => s + i.qty, 0)} items`)),
       h('div.list', o.items.map((i) => h('div.row.between', h('span', `${i.qty} × ${i.name}`)))),

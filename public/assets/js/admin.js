@@ -22,8 +22,9 @@ const SECTIONS = [
   ['dashboard', '📊', 'Dashboard'],
   ['orders', '🧾', 'Orders'],
   ['riders', '🛵', 'Riders'],
+  ['businesses', '🏪', 'Businesses'],
   ['customers', '👥', 'Customers'],
-  ['stores', '🏪', 'Stores & menus'],
+  ['stores', '🍽️', 'Stores & menus'],
   ['settings', '⚙️', 'Pricing'],
 ];
 const STATUS_FILTERS = {
@@ -50,7 +51,7 @@ async function start() {
       scheduleRefresh();
     },
     riders: () => scheduleRefresh(),
-    users: () => { toast('New rider application received'); scheduleRefresh(); },
+    users: (u) => { toast(u.role === 'merchant' ? 'New business application received' : 'New rider application received'); scheduleRefresh(); },
     rider_location: (p) => liveMap?.setMarker(`r${p.rider_id}`, p.lat, p.lng, '🛵', 'rider'),
   });
   render();
@@ -71,7 +72,7 @@ function scheduleRefresh() {
   if (document.querySelector('.modal-back')) return; // don't yank data from under an open form
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
-    if (['dashboard', 'orders', 'riders', 'customers'].includes(state.section)) render();
+    if (['dashboard', 'orders', 'riders', 'businesses', 'customers'].includes(state.section)) render();
   }, 800);
 }
 
@@ -86,7 +87,7 @@ async function render() {
   mount(root, h('div.admin', sidebar(stats), main));
   liveMap = null;
   try {
-    const views = { dashboard: viewDashboard, orders: viewOrders, riders: viewRiders, customers: viewCustomers, stores: viewStores, settings: viewSettings };
+    const views = { dashboard: viewDashboard, orders: viewOrders, riders: viewRiders, businesses: viewBusinesses, customers: viewCustomers, stores: viewStores, settings: viewSettings };
     mount(main, await views[state.section](stats));
     if (state.section === 'dashboard') initLiveMap();
   } catch (e) {
@@ -95,7 +96,7 @@ async function render() {
 }
 
 function sidebar(stats) {
-  const counts = { orders: stats?.waiting_for_rider, riders: stats?.riders_pending };
+  const counts = { orders: stats?.waiting_for_rider, riders: stats?.riders_pending, businesses: stats?.merchants_pending };
   return h('aside.side',
     h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'ops')),
     SECTIONS.map(([id, ico, label]) => h('button.nav', { class: state.section === id ? 'active' : '', onclick: () => go(id) },
@@ -200,6 +201,9 @@ async function openOrder(id) {
     h('div.form-grid',
       h('div', h('div.faint', 'Customer'), h('b', o.customer_name), h('div', o.customer_phone)),
       h('div', h('div.faint', 'Rider'), h('b', o.rider_name || '—'), h('div', o.rider_phone || '')),
+      o.merchant_owner_id && isActive(o.status) && h('div.full', h('div.faint', 'Store'),
+        h('span.badge', { class: o.store_status === 'ready' ? 'tone-green' : 'tone-amber' },
+          { new: 'Not yet accepted by store', preparing: 'Preparing', ready: 'Ready for pickup' }[o.store_status])),
       h('div.full', h('div.faint', 'Drop-off'), h('div', o.address), o.notes && h('div.faint', `Note: ${o.notes}`))),
     h('div.card.flat.stack',
       o.items.map((i) => h('div.row.between', h('span', `${i.qty} × ${i.name}`), h('span.num', money(i.price * i.qty)))),
@@ -248,6 +252,36 @@ async function viewRiders() {
   ];
 }
 
+async function viewBusinesses() {
+  const owners = await api('/admin/users?role=merchant');
+  const pending = owners.filter((u) => u.status === 'pending');
+  const rest = owners.filter((u) => u.status !== 'pending');
+  return [
+    head('Business owners', 'Stores that run their own orders through the business app.'),
+    pending.length > 0 && h('div.card.stack', { style: { borderColor: '#f3c8c3' } },
+      h('h3', `Applications to review (${pending.length})`),
+      h('p.faint', 'Approving opens the store to customers. Check the pickup pin and menu in Stores & menus first.'),
+      h('div.list', pending.map((u) => h('div.row',
+        h('div.grow', h('b', u.store_name || '(no store)'), h('div.faint', `${u.store_info || ''}`),
+          h('div.faint', `${u.name} · ${u.email} · ${u.phone} · applied ${ago(u.created_at)}`)),
+        u.store_id && h('button.btn.small', { onclick: () => { state.storeId = u.store_id; go('stores'); } }, 'Check store'),
+        h('button.btn.primary.small', { onclick: (e) => setUserStatus(e.target, u, 'active') }, 'Approve'),
+        h('button.btn.danger.small', { onclick: (e) => setUserStatus(e.target, u, 'suspended') }, 'Reject'))))),
+    h('div.table-wrap', h('table',
+      h('thead', h('tr', ['Store', 'Owner', 'Contact', 'Store status', 'Account', ''].map((t) => h('th', t)))),
+      h('tbody', rest.map((u) => h('tr',
+        h('td', h('b', u.store_name || '—'), h('div.faint', u.store_info || '')),
+        h('td', u.name),
+        h('td', h('div', u.email), h('div.faint', u.phone)),
+        h('td', u.store_active ? h('span.row', h('span.dot.on'), 'Open') : h('span.row', h('span.dot'), 'Closed')),
+        h('td', u.status === 'suspended' ? h('span.badge.tone-red', 'Suspended') : h('span.badge.tone-green', 'Active')),
+        h('td.right', u.status === 'suspended'
+          ? h('button.btn.small', { onclick: (e) => setUserStatus(e.target, u, 'active') }, 'Reactivate')
+          : h('button.btn.small.danger', { onclick: (e) => setUserStatus(e.target, u, 'suspended') }, 'Suspend'))))))),
+    !owners.length && h('div.empty', 'No business owners yet.'),
+  ];
+}
+
 async function viewCustomers() {
   const customers = await api('/admin/users?role=customer');
   return [head('Customers', `${customers.length} registered`), userTable(customers, false)];
@@ -272,7 +306,7 @@ function userTable(users, isRider) {
 }
 
 async function setUserStatus(btn, u, status) {
-  if (status === 'suspended' && !confirm(`Suspend ${u.name}? They will be signed out of the app.`)) return;
+  if (status === 'suspended' && !confirm(u.role === 'merchant' ? `Suspend ${u.name}? Their store will be closed to customers.` : `Suspend ${u.name}? They will be signed out of the app.`)) return;
   const r = await busy(btn, () => api(`/admin/users/${u.id}`, { method: 'PATCH', body: { status } }));
   if (r) { toast(status === 'active' ? `${u.name} is active` : `${u.name} suspended`); render(); }
 }
@@ -288,7 +322,8 @@ async function viewStores() {
     h('div.split',
       h('div.pick', merchants.map((x) => h('button', { class: x.id === state.storeId ? 'active' : '', onclick: () => { state.storeId = x.id; render(); } },
         h('span', { style: { fontSize: '22px' } }, x.emoji),
-        h('div.grow', h('b', x.name), h('div.faint', `${x.category} · ${x.product_count} items`)),
+        h('div.grow', h('b', x.name), h('div.faint', `${x.category} · ${x.product_count} items`),
+          h('div.faint', x.owner_name ? `Run by ${x.owner_name}` : 'Managed by Hatid')),
         !x.active && h('span.badge.tone-red', 'Closed')))),
       m ? h('div.stack',
         h('div.card.row',

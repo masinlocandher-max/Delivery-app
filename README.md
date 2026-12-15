@@ -1,12 +1,13 @@
 # Hatid — delivery platform
 
-One backend, three apps:
+One backend, four apps:
 
 | App | URL | Who it's for |
 | --- | --- | --- |
 | Customer app | `/customer` | Browse stores, order, pay COD or e-wallet, track the rider live, rate the delivery |
+| Business owner app | `/merchant` | Receive orders with a sound alert, accept or decline, mark preparing → ready, manage menu, sold-out items, opening and prep time, see daily sales |
 | Rider app | `/rider` | Go online, accept jobs, update each step, share location, see earnings |
-| Admin console | `/admin` | Live dashboard and map, dispatch and reassign, approve riders, manage stores, menus and pricing |
+| Admin console | `/admin` | Live dashboard and map, dispatch and reassign, approve riders and business owners, manage stores, menus and pricing |
 
 ## Run it
 
@@ -23,11 +24,13 @@ Demo accounts (password `password123` for all):
 | Role | Email |
 | --- | --- |
 | Customer | `customer@hatid.app` |
+| Business owner (Lola Nena’s Kusina) | `store@hatid.app` |
+| Business owner awaiting approval (Kanto Bakery) | `newstore@hatid.app` |
 | Rider | `rider@hatid.app`, `rider2@hatid.app` |
 | Rider awaiting approval | `newrider@hatid.app` |
 | Admin | `admin@hatid.app` |
 
-To see the whole flow, open the three apps in separate browser windows: sign in as the rider and go online, place an order as the customer, accept it as the rider, then step it through to delivered. Every screen updates live. In the rider app, **Simulate GPS** moves the rider toward the next stop so the customer's map moves even on a desktop.
+To see the whole flow, open the apps in separate browser windows: sign in as the rider and go online, order from **Lola Nena’s Kusina** as the customer, accept it as the rider, accept and mark it ready as the business owner, then step it through to delivered. Every screen updates live. In the rider app, **Simulate GPS** moves the rider toward the next stop so the customer's map moves even on a desktop.
 
 ## How an order moves
 
@@ -40,6 +43,17 @@ placed ──► accepted ──► picked_up ──► in_transit ──► del
 - **placed**: the order appears on every online rider's job board.
 - **accepted**: the first rider to tap *Accept* wins. Acceptance is a single conditional update, so two riders can never take the same job. Admins can also assign or reassign a rider until pickup.
 - A rider holds one active delivery at a time and must be online to accept.
+
+Stores run by a business owner also have a kitchen status that moves alongside the order:
+
+```
+new ──► preparing ──► ready        (business owner)
+ └──────────┴──► rejected → order cancelled with the store's reason
+```
+
+The rider can't mark the order picked up until the store marks it **ready**. Stores without an owner account are managed by admins and skip this step.
+
+Business owners sign up in the business app. The store is created closed and hidden; approving the owner in **Admin → Businesses** opens it. Suspending an owner closes their store. Owners only see their own store's orders and never see customer phone numbers.
 
 ## Money and pricing
 
@@ -59,7 +73,7 @@ server/
   pricing.js   distance and fee rules
 public/
   index.html   landing page linking the three apps
-  customer/ rider/ admin/   app shells
+  customer/ merchant/ rider/ admin/   app shells
   assets/js/   core.js (shared helpers), map.js (Leaflet), one file per app
   assets/css/app.css
 test/api.test.js
@@ -72,7 +86,8 @@ Configuration via environment variables: `PORT` (default 3000), `DB_PATH` (defau
 This is a working product foundation, not a finished production launch. These need real decisions or third-party accounts:
 
 - **Payments**: "E-wallet" only marks an order as prepaid. Connect a payment provider (e.g. GCash/Maya via a gateway) and confirm payment before dispatch.
-- **Merchant side**: stores are managed by admins; there is no merchant app to accept orders or mark food ready. Add one if stores need to confirm orders.
+- **Store payouts**: the business app shows sales, but settling money with stores (commission, payout schedule) still needs a decision and a payment process.
+- **Business verification**: approval exists, but there's no document upload (DTI/SEC, Mayor’s permit, BIR).
 - **Notifications**: live updates work while an app is open. Push notifications or SMS need a provider.
 - **Maps**: map tiles come from the public OpenStreetMap servers, which are not meant for heavy commercial traffic. Use a paid tile provider at scale, and a routing API if you want road distances instead of the 1.3× estimate.
 - **Rider verification**: the approval flow exists, but there's no document upload (license, OR/CR, NBI clearance).

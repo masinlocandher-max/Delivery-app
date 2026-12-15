@@ -75,7 +75,7 @@ function createApp(db) {
     const o = db.prepare(`
       SELECT o.*,
         m.name AS merchant_name, m.emoji AS merchant_emoji, m.address AS merchant_address,
-        m.lat AS merchant_lat, m.lng AS merchant_lng,
+        m.lat AS merchant_lat, m.lng AS merchant_lng, m.owner_id AS merchant_owner_id,
         c.name AS customer_name, c.phone AS customer_phone,
         r.name AS rider_name, r.phone AS rider_phone,
         rd.vehicle AS rider_vehicle, rd.plate AS rider_plate, rd.lat AS rider_lat, rd.lng AS rider_lng
@@ -93,7 +93,7 @@ function createApp(db) {
 
   // What each role is allowed to see of an order.
   function viewFor(user, o) {
-    if (user.role === 'rider' && o.rider_id !== user.id) {
+    if ((user.role === 'rider' && o.rider_id !== user.id) || user.role === 'merchant') {
       // Riders browsing the open job board don't get the customer's phone number.
       const { customer_phone, ...rest } = o;
       return rest;
@@ -105,6 +105,7 @@ function createApp(db) {
     if (user.role === 'admin') return true;
     if (user.role === 'customer') return o.customer_id === user.id;
     if (user.role === 'rider') return o.rider_id === user.id || (o.status === 'placed' && !o.rider_id);
+    if (user.role === 'merchant') return o.merchant_owner_id === user.id;
     return false;
   }
 
@@ -119,6 +120,10 @@ function createApp(db) {
     events.toUsers([o.customer_id], 'order', o);
     events.toUsers([o.rider_id, previousRiderId], 'order', o);
     events.toRole('admin', 'order', o);
+    if (o.merchant_owner_id) {
+      const { customer_phone, ...forStore } = o;
+      events.toUsers([o.merchant_owner_id], 'order', forStore);
+    }
     // Every rider's job board needs to know when a job opens up or is taken.
     events.toRole('rider', 'jobs', { id: o.id, status: o.status, rider_id: o.rider_id });
   }
@@ -137,8 +142,8 @@ function createApp(db) {
   const requireRole = (...roles) => (req, _res, next) => {
     if (!req.user) return next(new HttpError(401, 'Please sign in'));
     if (roles.length && !roles.includes(req.user.role)) return next(new HttpError(403, 'Not allowed for your account'));
-    if (req.user.role === 'rider' && req.user.status !== 'active' && !req.allowPending) {
-      return next(new HttpError(403, 'Your rider account is waiting for admin approval'));
+    if (['rider', 'merchant'].includes(req.user.role) && req.user.status !== 'active' && !req.allowPending) {
+      return next(new HttpError(403, `Your ${req.user.role === 'rider' ? 'rider' : 'business'} account is waiting for admin approval`));
     }
     next();
   };
@@ -157,16 +162,27 @@ function createApp(db) {
   // ---------- auth ----------
   api.post('/auth/register', h((req) => {
     const b = req.body || {};
-    const role = b.role === 'rider' ? 'rider' : 'customer';
+    const role = ['rider', 'merchant'].includes(b.role) ? b.role : 'customer';
     const name = str(b.name, 'Name', { max: 80 });
     const email = str(b.email, 'Email', { max: 120 }).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'Email looks invalid');
     const phone = str(b.phone, 'Phone', { min: 7, max: 20 });
     const password = str(b.password, 'Password', { min: 8, max: 100 });
     if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) fail(409, 'That email is already registered');
+    let store;
+    if (role === 'merchant') {
+      store = {
+        name: str(b.store_name, 'Business name', { max: 80 }),
+        category: str(b.category, 'Category', { max: 40 }),
+        address: str(b.address, 'Business address', { min: 5, max: 200 }),
+        // The pin is confirmed by an admin during approval; default to Makati CBD if not shared.
+        lat: b.lat ? num(b.lat, 'Latitude', { min: -90, max: 90 }) : 14.5580,
+        lng: b.lng ? num(b.lng, 'Longitude', { min: -180, max: 180 }) : 121.0244,
+      };
+    }
 
     const user = tx(() => {
-      const status = role === 'rider' ? 'pending' : 'active';
+      const status = role === 'customer' ? 'active' : 'pending';
       const r = db.prepare('INSERT INTO users (role, name, email, phone, password_hash, status) VALUES (?, ?, ?, ?, ?, ?)')
         .run(role, name, email, phone, hashPassword(password), status);
       if (role === 'rider') {
@@ -174,9 +190,14 @@ function createApp(db) {
         db.prepare('INSERT INTO riders (user_id, vehicle, plate) VALUES (?, ?, ?)')
           .run(r.lastInsertRowid, vehicle, str(b.plate, 'Plate', { optional: true, max: 20 }) || null);
       }
+      if (role === 'merchant') {
+        // New stores stay closed (hidden from customers) until the owner is approved.
+        db.prepare('INSERT INTO merchants (name, category, emoji, address, lat, lng, active, owner_id) VALUES (?, ?, ?, ?, ?, ?, 0, ?)')
+          .run(store.name, store.category, '🏪', store.address, store.lat, store.lng, r.lastInsertRowid);
+      }
       return db.prepare('SELECT * FROM users WHERE id = ?').get(r.lastInsertRowid);
     });
-    if (role === 'rider') events.toRole('admin', 'users', { id: user.id });
+    if (role !== 'customer') events.toRole('admin', 'users', { id: user.id, role });
     return { token: issueToken(user), user: publicUser(user) };
   }));
 
@@ -205,6 +226,7 @@ function createApp(db) {
   api.get('/merchants', requireRole(), h((req) => {
     const all = req.user.role === 'admin' && req.query.all === '1';
     return db.prepare(`SELECT m.*, (SELECT COUNT(*) FROM products p WHERE p.merchant_id = m.id) AS product_count
+      ${all ? ', (SELECT name FROM users u WHERE u.id = m.owner_id) AS owner_name' : ''}
       FROM merchants m ${all ? '' : 'WHERE active = 1'} ORDER BY name`).all();
   }));
 
@@ -286,6 +308,7 @@ function createApp(db) {
     const params = [];
     if (req.user.role === 'customer') { where.push('o.customer_id = ?'); params.push(req.user.id); }
     if (req.user.role === 'rider') { where.push('o.rider_id = ?'); params.push(req.user.id); }
+    if (req.user.role === 'merchant') { where.push('m.owner_id = ?'); params.push(req.user.id); }
     if (req.query.status) {
       const list = String(req.query.status).split(',').filter((s) => STATUS_LABEL[s]);
       if (list.length) { where.push(`o.status IN (${list.map(() => '?').join(',')})`); params.push(...list); }
@@ -299,7 +322,7 @@ function createApp(db) {
     const ids = db.prepare(`SELECT o.id FROM orders o
       JOIN users c ON c.id = o.customer_id JOIN merchants m ON m.id = o.merchant_id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY o.id DESC LIMIT ${limit}`).all(...params);
-    return ids.map((r) => loadOrder(r.id));
+    return ids.map((r) => viewFor(req.user, loadOrder(r.id)));
   }));
 
   api.get('/orders/:id', requireRole(), h((req) => {
@@ -370,6 +393,9 @@ function createApp(db) {
     if (!o || o.rider_id !== req.user.id) fail(404, 'Order not found');
     const next = RIDER_NEXT[o.status];
     if (!next) fail(400, `Order is ${o.status}; nothing to update`);
+    if (next === 'picked_up' && o.merchant_owner_id && o.store_status !== 'ready') {
+      fail(400, 'The store hasn’t marked this order ready yet');
+    }
     if (req.body?.status && req.body.status !== next) fail(400, `Next step is ${STATUS_LABEL[next]}`);
     tx(() => {
       db.prepare(`UPDATE orders SET status = ?, updated_at = datetime('now')
@@ -413,6 +439,7 @@ function createApp(db) {
       waiting_for_rider: byStatus.placed || 0,
       riders_online: one(`SELECT COUNT(*) AS n FROM riders r JOIN users u ON u.id=r.user_id WHERE r.online=1 AND u.status='active'`).n,
       riders_pending: one(`SELECT COUNT(*) AS n FROM users WHERE role='rider' AND status='pending'`).n,
+      merchants_pending: one(`SELECT COUNT(*) AS n FROM users WHERE role='merchant' AND status='pending'`).n,
       customers: one(`SELECT COUNT(*) AS n FROM users WHERE role='customer'`).n,
       avg_rating: one('SELECT ROUND(AVG(rating),1) AS n FROM orders WHERE rating IS NOT NULL').n,
       by_status: byStatus,
@@ -421,8 +448,12 @@ function createApp(db) {
   }));
 
   admin.get('/users', h((req) => {
-    const role = ['customer', 'rider', 'admin'].includes(req.query.role) ? req.query.role : null;
+    const role = ['customer', 'rider', 'admin', 'merchant'].includes(req.query.role) ? req.query.role : null;
     const rows = db.prepare(`SELECT u.*, r.vehicle, r.plate, r.online, r.lat, r.lng, r.last_seen,
+        (SELECT id FROM merchants WHERE owner_id = u.id LIMIT 1) AS store_id,
+        (SELECT name FROM merchants WHERE owner_id = u.id LIMIT 1) AS store_name,
+        (SELECT category || ' · ' || address FROM merchants WHERE owner_id = u.id LIMIT 1) AS store_info,
+        (SELECT active FROM merchants WHERE owner_id = u.id LIMIT 1) AS store_active,
         (SELECT COUNT(*) FROM orders o WHERE (o.customer_id = u.id OR o.rider_id = u.id)) AS order_count,
         (SELECT COUNT(*) FROM orders o WHERE o.rider_id = u.id AND o.status IN ('accepted','picked_up','in_transit')) AS active_jobs,
         (SELECT ROUND(AVG(rating),1) FROM orders o WHERE o.rider_id = u.id AND rating IS NOT NULL) AS rating
@@ -439,6 +470,11 @@ function createApp(db) {
     if (!['active', 'suspended'].includes(status)) fail(400, 'Status must be active or suspended');
     db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, u.id);
     if (status === 'suspended' && u.role === 'rider') db.prepare('UPDATE riders SET online = 0 WHERE user_id = ?').run(u.id);
+    if (u.role === 'merchant') {
+      // Approving a new business opens its store; suspending an owner closes it.
+      if (status === 'suspended') db.prepare('UPDATE merchants SET active = 0 WHERE owner_id = ?').run(u.id);
+      if (status === 'active' && u.status === 'pending') db.prepare('UPDATE merchants SET active = 1 WHERE owner_id = ?').run(u.id);
+    }
     events.toUsers([u.id], 'account', { status });
     return { ok: true };
   }));
@@ -540,6 +576,108 @@ function createApp(db) {
     return getSettings();
   }));
 
+  // ---------- business owner (merchant) ----------
+  const store = express.Router();
+  store.use(requireRole('merchant'));
+  const myStore = (req) => {
+    const m = db.prepare('SELECT * FROM merchants WHERE owner_id = ?').get(req.user.id);
+    if (!m) fail(404, 'No store is linked to your account. Contact support.');
+    return m;
+  };
+  const myProduct = (req) => {
+    const p = db.prepare('SELECT p.* FROM products p JOIN merchants m ON m.id = p.merchant_id WHERE p.id = ? AND m.owner_id = ?')
+      .get(req.params.id, req.user.id);
+    if (!p) fail(404, 'Item not found');
+    return p;
+  };
+
+  store.get('/', h((req) => {
+    const m = myStore(req);
+    m.products = db.prepare('SELECT * FROM products WHERE merchant_id = ? ORDER BY id').all(m.id);
+    return m;
+  }));
+
+  store.patch('/', h((req) => {
+    const m = myStore(req);
+    const b = req.body || {};
+    const f = {};
+    if (b.active !== undefined) f.active = b.active ? 1 : 0;
+    if (b.prep_minutes !== undefined) f.prep_minutes = num(b.prep_minutes, 'Prep time', { min: 0, max: 180, int: true });
+    if (b.emoji !== undefined) f.emoji = str(b.emoji, 'Icon', { max: 8 });
+    const keys = Object.keys(f);
+    if (!keys.length) fail(400, 'Nothing to update');
+    db.prepare(`UPDATE merchants SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k]), m.id);
+    return db.prepare('SELECT * FROM merchants WHERE id = ?').get(m.id);
+  }));
+
+  store.post('/products', h((req) => {
+    const m = myStore(req);
+    const f = productFields(req.body || {}, false);
+    const r = db.prepare('INSERT INTO products (merchant_id, name, description, price) VALUES (?, ?, ?, ?)')
+      .run(m.id, f.name, f.description, f.price);
+    return db.prepare('SELECT * FROM products WHERE id = ?').get(r.lastInsertRowid);
+  }));
+  store.patch('/products/:id', h((req) => {
+    const p = myProduct(req);
+    const f = productFields(req.body || {}, true);
+    const keys = Object.keys(f);
+    if (!keys.length) fail(400, 'Nothing to update');
+    db.prepare(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k]), p.id);
+    return db.prepare('SELECT * FROM products WHERE id = ?').get(p.id);
+  }));
+  store.delete('/products/:id', h((req) => {
+    db.prepare('DELETE FROM products WHERE id = ?').run(myProduct(req).id);
+    return { ok: true };
+  }));
+
+  store.get('/stats', h((req) => {
+    const m = myStore(req);
+    const today = "date(created_at, '+8 hours') = date('now', '+8 hours')";
+    const row = db.prepare(`SELECT
+        COUNT(*) AS orders,
+        COALESCE(SUM(CASE WHEN status = 'delivered' THEN subtotal END), 0) AS sales,
+        COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 END), 0) AS cancelled
+      FROM orders WHERE merchant_id = ? AND ${today}`).get(m.id);
+    const top = db.prepare(`SELECT oi.name, SUM(oi.qty) AS qty FROM order_items oi JOIN orders o ON o.id = oi.order_id
+      WHERE o.merchant_id = ? AND o.status != 'cancelled' AND date(o.created_at, '+8 hours') = date('now', '+8 hours')
+      GROUP BY oi.name ORDER BY qty DESC LIMIT 5`).all(m.id);
+    const week = db.prepare(`SELECT COALESCE(SUM(subtotal), 0) AS sales, COUNT(*) AS orders FROM orders
+      WHERE merchant_id = ? AND status = 'delivered' AND created_at >= datetime('now', '-7 days')`).get(m.id);
+    return { today: row, week, top_items: top };
+  }));
+
+  const STORE_NEXT = { new: 'preparing', preparing: 'ready' };
+  const STORE_NOTE = { preparing: 'Store accepted and is preparing the order', ready: 'Order is ready for pickup' };
+  api.post('/orders/:id/store-status', requireRole('merchant'), h((req) => {
+    const o = loadOrder(req.params.id);
+    if (!o || o.merchant_owner_id !== req.user.id) fail(404, 'Order not found');
+    if (!['placed', 'accepted'].includes(o.status)) fail(400, 'This order has already left the store or was cancelled');
+    const next = STORE_NEXT[o.store_status];
+    if (!next) fail(400, 'This order is already marked ready');
+    if (req.body?.status && req.body.status !== next) fail(400, `Next step is ${next}`);
+    tx(() => {
+      db.prepare(`UPDATE orders SET store_status = ?, updated_at = datetime('now') WHERE id = ?`).run(next, o.id);
+      addEvent(o.id, next, STORE_NOTE[next], req.user.id);
+    });
+    broadcastOrder(o.id);
+    return viewFor(req.user, loadOrder(o.id));
+  }));
+
+  api.post('/orders/:id/reject', requireRole('merchant'), h((req) => {
+    const o = loadOrder(req.params.id);
+    if (!o || o.merchant_owner_id !== req.user.id) fail(404, 'Order not found');
+    if (!['placed', 'accepted'].includes(o.status)) fail(400, 'This order can no longer be rejected');
+    const why = str(req.body?.reason, 'Reason', { optional: true, max: 200 }) || 'Store unable to fulfil the order';
+    const reason = `Store couldn’t take this order: ${why}`;
+    tx(() => {
+      db.prepare(`UPDATE orders SET status = 'cancelled', cancel_reason = ?, updated_at = datetime('now') WHERE id = ?`).run(reason, o.id);
+      addEvent(o.id, 'cancelled', reason, req.user.id);
+    });
+    broadcastOrder(o.id);
+    return viewFor(req.user, loadOrder(o.id));
+  }));
+
+  api.use('/store', store);
   api.use('/admin', admin);
   api.use((_req, _res, next) => next(new HttpError(404, 'Not found')));
 

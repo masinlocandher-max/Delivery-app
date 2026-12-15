@@ -19,7 +19,7 @@ function migrate(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      role TEXT NOT NULL CHECK (role IN ('customer','rider','admin')),
+      role TEXT NOT NULL CHECK (role IN ('customer','rider','admin','merchant')),
       name TEXT NOT NULL,
       email TEXT NOT NULL UNIQUE COLLATE NOCASE,
       phone TEXT,
@@ -43,7 +43,8 @@ function migrate(db) {
       address TEXT NOT NULL,
       lat REAL NOT NULL, lng REAL NOT NULL,
       prep_minutes INTEGER NOT NULL DEFAULT 15,
-      active INTEGER NOT NULL DEFAULT 1
+      active INTEGER NOT NULL DEFAULT 1,
+      owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL
     );
     CREATE TABLE IF NOT EXISTS products (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,7 +75,8 @@ function migrate(db) {
       cancel_reason TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      delivered_at TEXT
+      delivered_at TEXT,
+      store_status TEXT NOT NULL DEFAULT 'new' CHECK (store_status IN ('new','preparing','ready'))
     );
     CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
     CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
@@ -100,6 +102,28 @@ function migrate(db) {
       value TEXT NOT NULL
     );
   `);
+  upgrade(db);
+}
+
+// Bring databases created by earlier versions up to the current schema.
+function upgrade(db) {
+  const cols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
+  if (!cols('merchants').includes('owner_id')) {
+    db.exec('ALTER TABLE merchants ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  }
+  if (!cols('orders').includes('store_status')) {
+    db.exec(`ALTER TABLE orders ADD COLUMN store_status TEXT NOT NULL DEFAULT 'new' CHECK (store_status IN ('new','preparing','ready'))`);
+  }
+  // SQLite can't alter a CHECK constraint in place, so rebuild users if it predates the merchant role.
+  const usersSql = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'users'").get().sql;
+  if (!usersSql.includes("'merchant'")) {
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.exec('BEGIN');
+    db.exec(`CREATE TABLE users_new ${usersSql.slice(usersSql.indexOf('(')).replace("'admin')", "'admin','merchant')")}`);
+    db.exec('INSERT INTO users_new SELECT * FROM users; DROP TABLE users; ALTER TABLE users_new RENAME TO users;');
+    db.exec('COMMIT');
+    db.exec('PRAGMA foreign_keys = ON');
+  }
 }
 
 const DEFAULT_SETTINGS = {
@@ -123,6 +147,8 @@ function seed(db) {
   const pw = hashPassword('password123');
   addUser.run('admin', 'Ops Admin', 'admin@hatid.app', '09170000000', pw, 'active');
   addUser.run('customer', 'Maria Santos', 'customer@hatid.app', '09171234567', pw, 'active');
+  const owner = addUser.run('merchant', 'Nena Bautista', 'store@hatid.app', '09178880000', pw, 'active');
+  const owner2 = addUser.run('merchant', 'Carlo Lim', 'newstore@hatid.app', '09178881111', pw, 'pending');
   const r1 = addUser.run('rider', 'Jun Dela Cruz', 'rider@hatid.app', '09179876543', pw, 'active');
   const r2 = addUser.run('rider', 'Paolo Reyes', 'rider2@hatid.app', '09175551234', pw, 'active');
   const r3 = addUser.run('rider', 'Ana Villanueva', 'newrider@hatid.app', '09175550000', pw, 'pending');
@@ -167,6 +193,13 @@ function seed(db) {
     const m = addMerchant.run(name, cat, emoji, addr, lat, lng, prep);
     for (const [pn, pd, price] of products) addProduct.run(m.lastInsertRowid, pn, pd, price);
   }
+  // Lola Nena's is run by a business owner who uses the store app; the others are managed by admins.
+  db.prepare("UPDATE merchants SET owner_id = ? WHERE name LIKE 'Lola Nena%'").run(owner.lastInsertRowid);
+  // A store waiting for approval: hidden from customers until an admin approves its owner.
+  const pendingStore = db.prepare(
+    'INSERT INTO merchants (name, category, emoji, address, lat, lng, prep_minutes, active, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)'
+  ).run('Kanto Bakery', 'Bakery', '🥐', 'San Antonio Village, Makati', 14.5655, 121.0150, 10, owner2.lastInsertRowid);
+  addProduct.run(pendingStore.lastInsertRowid, 'Pandesal (10 pcs)', 'Fresh every morning', 5000);
 }
 
 module.exports = { open, DEFAULT_SETTINGS };
