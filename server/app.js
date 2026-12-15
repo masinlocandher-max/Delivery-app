@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { hashPassword, verifyPassword, issueToken, readToken } = require('./auth');
 const { quote } = require('./pricing');
 const events = require('./events');
+const payments = require('./payments');
 
 const ACTIVE_STATUSES = ['accepted', 'picked_up', 'in_transit'];
 const RIDER_NEXT = { accepted: 'picked_up', picked_up: 'in_transit', in_transit: 'delivered' };
@@ -27,7 +28,7 @@ const fail = (status, message) => { throw new HttpError(status, message); };
 function createApp(db) {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '100kb' }));
+  app.use(express.json({ limit: '100kb', verify:(req,res,buf)=>{if(req.path==='/webhooks/paymongo')req.rawBody=Buffer.from(buf);} }));
   app.use((req,res,next)=>{
     res.set('X-Content-Type-Options','nosniff');res.set('X-Frame-Options','DENY');res.set('Referrer-Policy','no-referrer');
     if(req.path.startsWith('/api/'))res.set('Cache-Control','no-store');
@@ -283,7 +284,7 @@ function createApp(db) {
     return quote(getSettings(), m, lat, lng);
   }));
 
-  api.post('/orders', requireRole('customer'), h((req) => {
+  api.post('/orders', requireRole('customer'), async (req,res,next) => { try {
     const b = req.body || {};
     const m = db.prepare('SELECT * FROM merchants WHERE id = ? AND active = 1').get(b.merchant_id);
     if (!m) fail(404, 'Store not found or closed');
@@ -291,8 +292,7 @@ function createApp(db) {
     const address = str(b.address, 'Delivery address', { min: 5, max: 200 });
     const notes = str(b.notes, 'Notes', { optional: true, max: 300 });
     if (b.payment_method !== 'ewallet') fail(400,'Prepaid online payment is required; COD is unavailable');
-    fail(503,'Online checkout is not available until payment verification is configured');
-    const payment = 'ewallet';
+    payments.settings();
     if (!Array.isArray(b.items) || b.items.length === 0) fail(400, 'Your cart is empty');
     if (b.items.length > 50) fail(400, 'Too many items');
 
@@ -311,22 +311,67 @@ function createApp(db) {
     const q = quote(getSettings(), m, lat, lng);
     if (!q.serviceable) fail(400, `Sorry, that address is ${q.distance_km} km away — outside our delivery area`);
 
-    const id = tx(() => {
-      const code = 'HT-' + crypto.randomBytes(3).toString('hex').toUpperCase();
-      const r = db.prepare(`INSERT INTO orders
-        (code, customer_id, merchant_id, subtotal, delivery_fee, total, rider_earning, distance_km, payment_method, address, lat, lng, notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(code, req.user.id, m.id, subtotal, q.delivery_fee, subtotal + q.delivery_fee, q.rider_earning,
-          q.distance_km, payment, address, lat, lng, notes);
-      const oid = Number(r.lastInsertRowid);
-      const addItem = db.prepare('INSERT INTO order_items (order_id, product_id, name, price, qty) VALUES (?, ?, ?, ?, ?)');
-      for (const { p, qty } of merged.values()) addItem.run(oid, p.id, p.name, p.price, qty);
-      addEvent(oid, 'placed', null, req.user.id);
-      return oid;
+    const existing=db.prepare("SELECT * FROM prepaid_checkouts WHERE customer_id=? AND order_id IS NULL AND state='pending' ORDER BY created_at DESC LIMIT 1").get(req.user.id);
+    if(existing) return res.status(409).json({error:'You already have a pending checkout. Open it from your account before placing another order.',reference:existing.reference});
+    const reference='HT-'+crypto.randomBytes(12).toString('hex');
+    const snapshot={merchant_id:m.id,subtotal,q,lat,lng,address,notes,items:[...merged.values()].map(({p,qty})=>({id:p.id,name:p.name,price:p.price,qty}))};
+    db.prepare('INSERT INTO prepaid_checkouts(reference,customer_id,snapshot,amount) VALUES (?,?,?,?)').run(reference,req.user.id,JSON.stringify(snapshot),subtotal+q.delivery_fee);
+    const session=await payments.create(reference,subtotal+q.delivery_fee);
+    const url=new URL(session.attributes.checkout_url);
+    if(url.origin!=='https://checkout.paymongo.com'||!/^cs_[A-Za-z0-9]+$/.test(session.id))fail(502,'Unexpected payment checkout response');
+    db.prepare('UPDATE prepaid_checkouts SET session_id=?,checkout_url=? WHERE reference=?').run(session.id,url.href,reference);
+    res.json({reference,checkout_url:url.href});
+    } catch(e){next(e);}
+  });
+
+  function finalizeCheckout(checkout,session){
+    const paymentId=payments.paid(session,checkout);
+    if(!paymentId)return null;
+    let created=false;
+    const id=tx(()=>{
+      const row=db.prepare('SELECT * FROM prepaid_checkouts WHERE reference=?').get(checkout.reference);
+      if(row.order_id)return row.order_id;
+      const s=JSON.parse(row.snapshot);
+      const o=db.prepare("INSERT INTO orders(code,customer_id,merchant_id,subtotal,delivery_fee,total,rider_earning,distance_km,payment_method,address,lat,lng,notes) VALUES (?,?,?,?,?,?,?,?,'ewallet',?,?,?,?)").run(row.reference,row.customer_id,s.merchant_id,s.subtotal,s.q.delivery_fee,row.amount,s.q.rider_earning,s.q.distance_km,s.address,s.lat,s.lng,s.notes);
+      const oid=Number(o.lastInsertRowid);
+      const add=db.prepare('INSERT INTO order_items(order_id,product_id,name,price,qty) VALUES (?,?,?,?,?)');
+      for(const p of s.items)add.run(oid,p.id,p.name,p.price,p.qty);
+      db.prepare("UPDATE prepaid_checkouts SET order_id=?,payment_id=?,state='paid' WHERE reference=?").run(oid,paymentId,row.reference);
+      addEvent(oid,'placed','Verified online payment received',row.customer_id);
+      created=true;return oid;
     });
-    broadcastOrder(id);
+    if(created)broadcastOrder(id);
     return loadOrder(id);
+  }
+  api.get('/checkout/pending',requireRole('customer'),h(req=>{
+    const c=db.prepare("SELECT reference,checkout_url FROM prepaid_checkouts WHERE customer_id=? AND state='pending' ORDER BY created_at DESC LIMIT 1").get(req.user.id);
+    return c||null;
   }));
+  api.post('/checkout/:reference/verify',requireRole('customer'),async(req,res,next)=>{try{
+    const c=db.prepare('SELECT * FROM prepaid_checkouts WHERE reference=? AND customer_id=?').get(req.params.reference,req.user.id);
+    if(!c)fail(404,'Checkout not found');
+    if(c.order_id)return res.json({status:'paid',order:loadOrder(c.order_id)});
+    if(!c.session_id)return res.json({status:'pending',checkout_url:null});
+    const session=await payments.retrieve(c.session_id);
+    const order=finalizeCheckout(c,session);
+    if(order)return res.json({status:'paid',order});
+    if(session.attributes?.status==='expired'){
+      db.prepare("UPDATE prepaid_checkouts SET state='expired' WHERE reference=? AND order_id IS NULL").run(c.reference);
+      return res.json({status:'expired'});
+    }
+    res.json({status:'pending',checkout_url:c.checkout_url});
+  }catch(e){next(e);}});
+  app.post('/webhooks/paymongo',async(req,res,next)=>{try{
+    if(!payments.verify(req.rawBody,req.get('Paymongo-Signature')))return res.status(401).json({error:'Invalid signature'});
+    const e=req.body?.data, a=e?.attributes||e;
+    if(a?.type!=='checkout_session.payment.paid')return res.json({ok:true});
+    const session=a.data;
+    const c=db.prepare('SELECT * FROM prepaid_checkouts WHERE session_id=?').get(session?.id||'');
+    if(!c||c.order_id)return res.json({ok:true});
+    const verified=await payments.retrieve(c.session_id);
+    if(!finalizeCheckout(c,verified))return res.status(503).json({error:'Payment not yet verified'});
+    res.json({ok:true});
+  }catch(e){next(e);}});
 
   api.post('/orders/:id/rate', requireRole('customer'), h((req) => {
     const o = loadOrder(req.params.id);

@@ -13,6 +13,8 @@ function open() {
   migrate(db);
   seed(db);
   if (process.env.NODE_ENV === 'production') {
+    const old=db.prepare("SELECT COUNT(*) AS n FROM orders WHERE status IN ('placed','accepted','picked_up','in_transit') AND id NOT IN (SELECT order_id FROM prepaid_checkouts WHERE order_id IS NOT NULL)").get().n;
+    if(old)throw new Error('Unverified legacy active orders: reconcile before production');
     const demo = db.prepare("SELECT password_hash FROM users WHERE email LIKE '%@hatid.app'").all();
     if (demo.some(u => require('./auth').verifyPassword('password123', u.password_hash))) throw new Error('Demo credentials detected; use a clean production database');
   }
@@ -113,7 +115,7 @@ function migrate(db) {
     reference TEXT PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES users(id),
     session_id TEXT UNIQUE, checkout_url TEXT, snapshot TEXT NOT NULL,
     amount INTEGER NOT NULL, order_id INTEGER UNIQUE REFERENCES orders(id),
-    payment_id TEXT UNIQUE, created_at TEXT NOT NULL DEFAULT(datetime('now'))
+    payment_id TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','paid','expired')), created_at TEXT NOT NULL DEFAULT(datetime('now'))
   );`);
 }
 

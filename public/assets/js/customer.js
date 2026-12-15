@@ -66,6 +66,15 @@ async function start() {
   const [merchants, orders] = await Promise.all([api('/merchants'), api('/orders')]);
   state.merchants = merchants;
   for (const o of orders) state.orders.set(o.id, o);
+  const ref=new URLSearchParams(location.search).get('checkout');
+  if(ref){
+    history.replaceState(null,'',location.pathname);
+    try{
+      const result=await api('/checkout/'+encodeURIComponent(ref)+'/verify',{method:'POST'});
+      if(result.status==='paid'){state.cart=null;saveCart();state.orders.set(result.order.id,result.order);return go('track',{orderId:result.order.id});}
+      toast(result.status==='expired'?'Checkout expired. You can try again.':'Payment pending. Check your account to resume.','red');
+    }catch(e){toast(e.message,'red');}
+  }
   const active = orders.find((o) => isActive(o.status));
   if (active) go('track', { orderId: active.id });
   else go('home');
@@ -79,6 +88,17 @@ function showAuth() {
   }));
 }
 
+async function resumePayment(){
+  await busy(null,async()=>{
+    const c=await api('/checkout/pending');
+    if(!c)return toast('No pending payment');
+    const r=await api('/checkout/'+encodeURIComponent(c.reference)+'/verify',{method:'POST'});
+    if(r.status==='paid'){state.cart=null;saveCart();state.orders.set(r.order.id,r.order);go('track',{orderId:r.order.id});}
+    else if(r.status==='expired')toast('Checkout expired. Please start again.');
+    else if(r.checkout_url)window.location.assign(r.checkout_url);
+    else toast('Payment session could not be confirmed. Contact support.','red');
+  });
+}
 function logout() {
   stopEvents?.();
   session.clear();
@@ -280,7 +300,7 @@ function viewCheckout() {
   const quoteEl = h('div.stack');
   const addressInput = h('input', { name: 'address', required: true, minlength: 5, placeholder: 'House no., street, building, landmark', value: loc.address || '' });
   const notesInput = h('textarea', { name: 'notes', placeholder: 'e.g. Leave at the guard house, call when outside' });
-  const placeBtn = h('button.btn.primary.block.big', { type: 'submit' }, 'Place order');
+  const placeBtn = h('button.btn.primary.block.big', { type: 'submit' }, 'Continue to payment');
 
   const renderQuote = (error) => {
     const sub = cartTotal();
@@ -352,11 +372,7 @@ function viewCheckout() {
         });
         localStorage.setItem('hatid.location', JSON.stringify({ lat: loc.lat, lng: loc.lng, address: fd.get('address') }));
         state.location = { lat: loc.lat, lng: loc.lng, address: fd.get('address') };
-        state.cart = null;
-        saveCart();
-        state.orders.set(order.id, order);
-        toast('Order placed! Finding you a rider…', 'green');
-        go('track', { orderId: order.id });
+        window.location.assign(order.checkout_url);
       });
     },
   },
@@ -549,6 +565,7 @@ function viewAccount() {
         h('div.kpi', h('div.v', state.location ? '📍' : '—'), h('div.l', 'Saved address'))),
       state.location && h('div.card', h('p.faint', 'Default drop-off'), h('p', state.location.address)),
       h('button.btn.block', { onclick: () => modal('Help & support', h('p.muted', 'For order problems, open the order and call your rider, or reach our support team. Support contact details go here before launch.')) }, 'Help & support'),
+      h('button.btn.block', { onclick: resumePayment }, 'Check or resume payment'),
       h('button.btn.danger.block', { onclick: logout }, 'Sign out')),
   ];
 }
