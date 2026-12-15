@@ -403,7 +403,7 @@ function updateJob(fit = false) {
       h('p.muted', stop.addr),
       stopDistance(o),
       toStore && o.merchant_owner_id && h('span.badge', { class: o.store_status === 'ready' ? 'tone-green' : 'tone-amber' }, kitchen),
-      !toStore && o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
+      (o.special_request || !toStore) && o.notes && h('p', { style: { background: 'var(--amber-2)', padding: '8px 10px', borderRadius: '8px', fontSize: '14px' } }, `📝 ${o.notes}`),
       h('div.row.wrap',
         h('a.btn.small', { href: mapsLink(stop.lat, stop.lng), target: '_blank', rel: 'noopener' }, '🧭 Navigate'),
         !toStore && o.customer_phone && h('a.btn.small', { href: `tel:${o.customer_phone}` }, '📞 Call customer'),

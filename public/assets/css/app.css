@@ -373,3 +373,15 @@ button:focus-visible,a:focus-visible {outline:3px solid var(--blue-bright);outli
 
 @media(min-width:900px){.customer-shell .topbar{position:static}.desktop-navigation .brand{flex:none}.desktop-navigation>.row{flex:none}}
 .customer-shell .cart-item .qty button{min-width:40px;min-height:40px}
+
+/* Highlight off-marketplace service without introducing another public role. */
+.special-highlight{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:18px;border:1px solid var(--line);border-left:5px solid var(--yellow);border-radius:16px;background:var(--white);box-shadow:var(--shadow)}
+.special-highlight-icon{width:50px;height:50px;flex:none;display:grid;place-items:center;border-radius:14px;background:var(--amber-2);color:var(--yellow-ink)}
+.special-kicker{display:block;font-size:11px;font-weight:750;letter-spacing:.10em;color:var(--blue);margin-bottom:5px}
+.special-highlight h2{font-size:clamp(18px,3vw,25px);margin-bottom:6px;color:var(--navy)}
+.special-highlight p{font-size:14px;color:var(--ink-2)}
+.special-highlight .btn{min-height:44px}
+.special-page{max-width:840px;margin:0 auto;width:100%}
+.special-page [hidden]{display:none!important}
+.special-intro{min-height:150px}
+@media(max-width:600px){.special-highlight .btn{width:100%}.special-highlight{padding:14px;gap:10px}.special-highlight .grow{min-width:180px}}

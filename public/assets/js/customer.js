@@ -22,7 +22,7 @@ const state = {
   location: loadLocation(),
   here: null,         // live GPS fix { lat, lng, accuracy }
   gpsError: null,
-  query:'', products:[], catalogError:null, authReturn:null, searchSequence:0,
+  query:'', products:[], catalogError:null, authReturn:null, searchSequence:0,specialDraft:null,specialRequests:[],specialError:null,
 };
 let stopEvents = null;
 let trackMap = null;
@@ -72,12 +72,14 @@ async function start() {
     history.replaceState(null,'',location.pathname);
     try{
       const result=await api('/checkout/'+encodeURIComponent(ref)+'/verify',{method:'POST'});
-      if(result.status==='paid'){state.cart=null;saveCart();state.orders.set(result.order.id,result.order);return go('track',{orderId:result.order.id});}
+      if(result.status==='paid'){if(!result.order.special_request){state.cart=null;saveCart();}state.orders.set(result.order.id,result.order);return go('track',{orderId:result.order.id});}
       toast(result.status==='expired'?'Checkout expired. You can try again.':'Payment pending. Check your account to resume.','red');
     }catch(e){toast(e.message,'red');}
   }
   const destination=state.authReturn;state.authReturn=null;
   if(destination==='checkout' && state.cart)return go('checkout');
+  if(destination==='special')return go('special');
+  if(destination==='requests')return openRequests();
   if(destination==='orders'||destination==='account')return go(destination);
   go('home');
 }
@@ -97,8 +99,8 @@ function showAuth(destination='account',mode='login'){
   state.authReturn=destination;
   mount(root,authScreen({
     app:'customer',api,session,onReady:()=>start().catch(showBootError),
-    initialMode:mode,onBack:()=>go(destination==='checkout'?'cart':'home'),
-    title:destination==='checkout'?'Sign up or log in to checkout':'Welcome to PAHALIW',
+    initialMode:mode,onBack:()=>go(destination==='checkout'?'cart':destination==='special'?'special':'home'),
+    title:destination==='checkout'?'Sign up or log in to checkout':destination==='special'?'Sign up to submit your request':'Welcome to PAHALIW',
     tagline:'Shop local, pay online and track your deliveries. Your cart stays with you.',
   }));
 }
@@ -111,7 +113,7 @@ async function resumePayment(){
     const c=await api('/checkout/pending');
     if(!c)return toast('No pending payment');
     const r=await api('/checkout/'+encodeURIComponent(c.reference)+'/verify',{method:'POST'});
-    if(r.status==='paid'){state.cart=null;saveCart();state.orders.set(r.order.id,r.order);go('track',{orderId:r.order.id});}
+    if(r.status==='paid'){if(!r.order.special_request){state.cart=null;saveCart();}state.orders.set(r.order.id,r.order);go('track',{orderId:r.order.id});}
     else if(r.status==='expired')toast('Checkout expired. Please start again.');
     else if(r.checkout_url)window.location.assign(r.checkout_url);
     else toast('Payment session could not be confirmed. Contact support.','red');
@@ -120,7 +122,7 @@ async function resumePayment(){
 function logout() {
   stopEvents?.();
   session.clear();
-  state.orders.clear();state.me=null;state.authReturn=null;state.location=null;state.here=null;
+  state.orders.clear();state.me=null;state.authReturn=null;state.location=null;state.here=null;state.specialDraft=null;state.specialRequests=[];
   localStorage.removeItem('hatid.location');
   go('home');
 }
@@ -194,7 +196,7 @@ function cartBar() {
 }
 
 function render() {
-  const views = { home:viewHome,search:viewSearch,cart:viewCart,store:viewStore,checkout:viewCheckout,track:viewTrack,orders:viewOrders,account:viewAccount };
+  const views = { home:viewHome,search:viewSearch,cart:viewCart,store:viewStore,checkout:viewCheckout,track:viewTrack,orders:viewOrders,account:viewAccount,special:viewSpecial,requests:viewRequests };
   mount(root, shell(views[state.view](), cartBar()));
   if (state.view === 'track') initTrackMap();
 }
@@ -282,6 +284,7 @@ function viewHome(){
       h('div.mobile-search',searchForm()),
       active&&h('button.card.row',{onclick:()=>go('track',{orderId:active.id})},h('span.dot.live'),h('div.grow',h('b',STATUS[active.status].label),h('p.faint',active.merchant_name))),
       h('section.hero.shop-hero',h('div.hero-copy',h('span.hero-kicker','SHOP • ORDER • DELIVER'),h('h1','Everything you need, delivered to you.'),h('p','Food, groceries and daily essentials from our local stores.')),h('div.hero-art',uiIcon('bag')),h('div.hero-rule')),
+      specialCard(),
       h('div.shop-assurance',h('span','Shop local'),h('span','Secure online payment'),h('span','No COD')),
       locationBar(),
       h('section.shop-section',h('h2','Categories'),h('div.shop-categories',cats.map(c=>h('button.category-card',{class:c===state.category?'active':'','aria-pressed':String(c===state.category),onclick:()=>{state.category=c;render();}},h('span.category-icon',uiIcon(categoryIcon(c))),h('span',c))))),
@@ -292,7 +295,7 @@ function viewHome(){
 }
 function viewSearch(){
   const stores=state.merchants.filter(m=>!state.query||(m.name+' '+m.category).toLowerCase().includes(state.query.toLowerCase()));
-  return [h('header.topbar',h('h2','Search')),h('main.page.shopping-page',searchForm(),h('section.shop-section',h('h2','Stores'),h('div.shop-store-grid',stores.map(storeCard)),!stores.length&&h('p.faint','No matching stores.')),h('section.shop-section',h('h2','Products'),state.searchError?h('p.notice.bad',state.searchError):state.searchResults===null?h('p.faint','Searching…'):h('div.shop-product-grid',(state.searchResults||state.products).map(productCard)),state.searchResults?.length===0&&h('p.faint','No matching products.')))];
+  return [h('header.topbar',h('h2','Search')),h('main.page.shopping-page',searchForm(),specialCard(),h('section.shop-section',h('h2','Stores'),h('div.shop-store-grid',stores.map(storeCard)),!stores.length&&h('p.faint','No matching stores.')),h('section.shop-section',h('h2','Products'),state.searchError?h('p.notice.bad',state.searchError):state.searchResults===null?h('p.faint','Searching…'):h('div.shop-product-grid',(state.searchResults||state.products).map(productCard)),state.searchResults?.length===0&&h('p.faint','No matching products.')))];
 }
 async function openStore(id){
   const m=await busy(null,()=>api('/catalog/merchants/'+id));
@@ -307,6 +310,63 @@ function changeQuantity(m,product,qty){
   if(qty<=0)delete state.cart.items[product.id];
   else state.cart.items[product.id]={id:product.id,name:product.name,price:product.price,qty:Math.min(qty,50)};
   saveCart();render();return true;
+}
+function specialCard(){
+  return h('section.special-highlight',
+    h('div.special-highlight-icon',uiIcon('bag')),
+    h('div.grow',h('span.special-kicker','PAHALIW SPECIAL REQUEST'),h('h2','Wala sa marketplace? Pahaliw mo!'),h('p','Request a purchase from an unlisted store, or arrange a pickup and delivery. Tell us what you need.')),
+    h('button.btn.primary',{onclick:()=>go('special')},'Make a request →'));
+}
+function viewSpecial(){
+  const d=state.specialDraft||{},kind=h('select',{name:'kind',required:true},h('option',{value:'buy',selected:d.kind!=='pickup'},'Buy and deliver'),h('option',{value:'pickup',selected:d.kind==='pickup'},'Pick up and deliver'));
+  const budget=h('input',{name:'budget',type:'number',min:1,max:10000,step:'0.01',value:d.budget||'',placeholder:'Maximum budget in pesos'});
+  const budgetField=field('Maximum item budget (₱)',budget,'Delivery fee is quoted separately.');
+  function toggleBudget(){budgetField.hidden=kind.value==='pickup';budget.required=kind.value==='buy';}
+  kind.addEventListener('change',toggleBudget);toggleBudget();
+  const form=h('form.card.stack',{onsubmit:async e=>{
+    e.preventDefault();const v=Object.fromEntries(new FormData(form));state.specialDraft=v;
+    if(!state.me)return showAuth('special','register');
+    const btn=form.querySelector('button[type=submit]');
+    await busy(btn,async()=>{
+      await api('/special-requests',{method:'POST',body:{...v,budget:kind.value==='buy'?Math.round(Number(v.budget)*100):0,confirm_allowed:v.confirm_allowed==='on'}});
+      state.specialDraft=null;toast('Request submitted for review','green');await openRequests();
+    });
+  }},
+  h('h2','Tell us what you need'),
+  field('Request type',kind),
+  field('Store or pickup name',h('input',{name:'pickup_name',required:true,minlength:2,maxlength:100,value:d.pickup_name||'',placeholder:'Name of store, seller or pickup point'})),
+  field('Pickup address',h('input',{name:'pickup_address',required:true,minlength:5,maxlength:200,value:d.pickup_address||'',placeholder:'Street, barangay or nearby landmark'})),
+  field('Delivery address',h('input',{name:'dropoff_address',required:true,minlength:5,maxlength:200,value:d.dropoff_address||'',placeholder:'Where should we deliver?'})),
+  field('Special instructions',h('textarea',{name:'instructions',required:true,minlength:5,maxlength:1200,rows:5,value:d.instructions||'',placeholder:'Items, quantity, size, preferred brand, pickup instructions, and substitutions you will accept.'})),
+  budgetField,
+  h('label.choice',h('input',{type:'checkbox',name:'confirm_allowed',required:true,checked:d.confirm_allowed==='on'}),h('span','I confirm this request is for permitted goods or errands. No restricted, illegal, hazardous or prescription items.')),
+  h('p.faint','No payment now. We will review your request and send a quote. Approve and pay online before dispatch. No COD or rider cash advances.'),
+  h('button.btn.primary.block',{type:'submit'},state.me?'Submit request':'Sign up to submit request'));
+  return [h('header.topbar',h('button.back-btn',{onclick:()=>go('home')},'← Home'),h('h2','Special request')),h('main.page.special-page',specialCardIntro(),form,h('button.btn.block',{onclick:()=>openRequests()},'My special requests'))];
+}
+function specialCardIntro(){return h('section.hero.shop-hero.special-intro',h('div.hero-copy',h('span.hero-kicker','BEYOND THE MARKETPLACE'),h('h1','Pahaliw mo.'),h('p','Unlisted stores, pickup errands and special deliveries. One request, one confirmed quote, one cashless payment.')),h('div.hero-rule'));}
+async function openRequests(){
+  if(!state.me)return showAuth('requests','login');
+  state.specialError=null;try{state.specialRequests=await api('/special-requests');}catch(e){state.specialError=e.message;}
+  go('requests');
+}
+function viewRequests(){
+  const labels={requested:'Under review',quoted:'Quote ready',checkout:'Payment pending',paid:'Paid — view delivery',declined:'Not available',cancelled:'Cancelled'};
+  return [h('header.topbar',h('button.back-btn',{onclick:()=>go('home')},'← Home'),h('h2','My special requests')),
+    h('main.page.special-page',h('button.btn.primary',{onclick:()=>go('special')},'New special request'),h('button.link',{onclick:openRequests},'Refresh requests'),
+      state.specialError&&h('p.notice.bad',state.specialError),
+      !state.specialRequests.length&&!state.specialError&&h('div.empty','No special requests yet.'),
+      state.specialRequests.map(s=>{
+        const expired=s.quote_expires_at&&new Date(s.quote_expires_at.replace(' ','T')+'Z')<=new Date();
+        return h('article.card.stack',h('div.row.between',h('h3',s.pickup_name),h('span.badge.tone-blue',labels[s.state]||s.state)),
+          h('p.faint','Request #'+s.id+' · '+(s.kind==='buy'?'Buy and deliver':'Pick up and deliver')),
+          h('p',s.instructions),s.quote_note&&h('p.faint',s.quote_note),
+          s.purchase_amount!=null&&h('div.stack',h('div.summary-line',h('span','Item cost'),h('b',money(s.purchase_amount))),h('div.summary-line',h('span','Delivery fee'),h('b',money(s.delivery_fee))),h('div.summary-line.total',h('span','Total'),h('b',money(s.purchase_amount+s.delivery_fee)))),
+          s.state==='quoted'&&(expired?h('p.notice.warn','Quote expired. Request a refreshed quote from support.'):h('button.btn.primary.block',{onclick:e=>busy(e.currentTarget,async()=>{const p=await api('/special-requests/'+s.id+'/pay',{method:'POST'});location.assign(p.checkout_url);})},'Accept quote and pay')),
+          s.state==='checkout'&&h('button.btn.block',{onclick:resumePayment},'Check or resume payment'),
+          s.state==='paid'&&s.order_id&&h('button.btn.primary',{onclick:async()=>{const o=await busy(null,()=>api('/orders/'+s.order_id));if(o){state.orders.set(o.id,o);go('track',{orderId:o.id});}}},'Track delivery'),
+          ['requested','quoted'].includes(s.state)&&h('button.btn.danger',{onclick:e=>busy(e.currentTarget,async()=>{if(confirm('Cancel this request?')){await api('/special-requests/'+s.id+'/cancel',{method:'POST'});await openRequests();}})},'Cancel request'));
+      }))];
 }
 function viewCart(){
   const c=state.cart;
@@ -612,6 +672,7 @@ function viewOrders() {
   return [
     h('header.topbar', h('h2', 'Your orders')),
     h('div.page',
+      h('button.btn.block',{onclick:openRequests},'My special requests'),
       active.length > 0 && h('div.section-title', 'In progress'),
       active.map(card),
       past.length > 0 && h('div.section-title', 'Past orders'),
@@ -636,6 +697,7 @@ function viewAccount() {
         h('div.kpi', h('div.v', state.location ? '📍' : '—'), h('div.l', 'Saved address'))),
       state.location && h('div.card', h('p.faint', 'Default drop-off'), h('p', state.location.address)),
       h('button.btn.block', { onclick: () => modal('Help & support', h('p.muted', 'For order problems, open the order and call your rider, or reach our support team. Support contact details go here before launch.')) }, 'Help & support'),
+      h('button.btn.block', { onclick: openRequests }, 'My special requests'),
       h('button.btn.block', { onclick: resumePayment }, 'Check or resume payment'),
       h('button.btn.danger.block', { onclick: logout }, 'Sign out')),
   ];
