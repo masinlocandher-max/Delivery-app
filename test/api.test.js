@@ -273,3 +273,35 @@ test('GPS: rider steps are stamped with location; store sets its pin from GPS', 
   assert.equal(r.lat, 14.5571);
   assert.equal(r.accuracy, 9);
 });
+
+test('suspended accounts are told why, and blocked everywhere else', async () => {
+  const admin = await login('admin@hatid.app');
+  const reg = (await call('POST', '/auth/register', {
+    body: { name: 'Sus Pended', email: 'sus@example.com', phone: '09170009999', password: 'longpassword' },
+  })).body;
+  await call('PATCH', `/admin/users/${reg.user.id}`, { token: admin, body: { status: 'suspended' } });
+  const me = await call('GET', '/me', { token: reg.token });
+  assert.equal(me.status, 200);
+  assert.equal(me.body.status, 'suspended');
+  const blocked = await call('GET', '/merchants', { token: reg.token });
+  assert.equal(blocked.status, 403);
+  assert.match(blocked.body.error, /suspended/);
+  const relog = await call('POST', '/auth/login', { body: { email: 'sus@example.com', password: 'longpassword' } });
+  assert.equal(relog.status, 403);
+});
+
+test('going online does not count as a GPS fix; missing accuracy stays unknown', async () => {
+  const admin = await login('admin@hatid.app');
+  const reg = (await call('POST', '/auth/register', {
+    body: { role: 'rider', name: 'No Gps', email: 'nogps@example.com', phone: '09170004444', password: 'longpassword' },
+  })).body;
+  await call('PATCH', `/admin/users/${reg.user.id}`, { token: admin, body: { status: 'active' } });
+  await call('POST', '/rider/status', { token: reg.token, body: { online: true } });
+  let row = (await call('GET', '/admin/users?role=rider', { token: admin })).body.find((u) => u.id === reg.user.id);
+  assert.equal(row.online, 1);
+  assert.equal(row.last_seen, null, 'no GPS has been shared yet');
+  await call('POST', '/rider/location', { token: reg.token, body: { lat: 14.55, lng: 121.02 } });
+  row = (await call('GET', '/admin/users?role=rider', { token: admin })).body.find((u) => u.id === reg.user.id);
+  assert.ok(row.last_seen);
+  assert.equal(row.accuracy, null);
+});

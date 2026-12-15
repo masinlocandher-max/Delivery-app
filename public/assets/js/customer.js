@@ -1,6 +1,7 @@
 import {
   createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal,
   STATUS, STEPS, isActive, time, dateTime, ago, authScreen, cap,
+  setNotice,
 } from './core.js';
 import { createMap } from './map.js';
 import { getPosition, permissionState, roadKm, formatDistance } from './geo.js';
@@ -47,13 +48,18 @@ async function start() {
   try {
     state.me = await api('/me');
     if (state.me.role !== 'customer') throw new Error('wrong role');
-  } catch {
+    if (state.me.status === 'suspended') throw Object.assign(new Error('This account is suspended. Please contact Hatid support.'), { show: true });
+  } catch (e) {
+    if (e.show) setNotice(e.message);
+    stopEvents?.();
     session.clear();
     return showAuth();
   }
+  stopEvents?.();
   stopEvents = connectEvents(session, {
     order: (o) => onOrderUpdate(o),
     rider_location: (p) => onRiderLocation(p),
+    account: () => start(),
   });
   // Only ask the browser for location without a tap if the user already allowed it.
   if (await permissionState() === 'granted') locate({ quiet: true });

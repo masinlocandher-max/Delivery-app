@@ -232,9 +232,12 @@ tr.clickable:hover td { background: #fcfbf9; }
 .form-grid .full { grid-column: 1 / -1; }
 @media (max-width: 900px) {
   .admin { grid-template-columns: 1fr; }
-  .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; }
-  .side .brand { padding: 4px 8px; width: 100%; }
-  .side .foot { display: none; }
+  .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; gap: 6px; padding: 12px; }
+  .side .brand { padding: 2px 4px 6px; width: auto; order: -2; flex: 1 0 calc(100% - 150px); }
+  .side button.nav { width: auto; padding: 7px 12px; font-size: 13px; background: rgba(255, 255, 255, .06); border-radius: 99px; }
+  .side .count { margin-left: 4px; }
+  .side .foot { order: -1; flex: 0 0 140px; justify-content: flex-end; margin: 0; border: 0; padding: 2px 4px; display: flex; gap: 10px; align-items: center; font-size: 12px; }
+  .side .foot > div { display: none; }
   .main { padding: 20px 16px; }
   .grid-2, .split { grid-template-columns: 1fr; }
 }

@@ -1,6 +1,7 @@
 import {
   createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
   isActive, time, ago, dateTime, authScreen, cap, plural, parseDate,
+  setNotice,
 } from './core.js';
 import { createMap } from './map.js';
 import { distanceKm, formatDistance } from './geo.js';
@@ -64,7 +65,10 @@ async function start() {
   try {
     state.me = await api('/me');
     if (state.me.role !== 'admin') throw new Error('wrong role');
-  } catch {
+    if (state.me.status === 'suspended') throw Object.assign(new Error('This account is suspended. Please contact Hatid support.'), { show: true });
+  } catch (e) {
+    if (e.show) setNotice(e.message);
+    stopEvents?.();
     session.clear();
     return showAuth();
   }

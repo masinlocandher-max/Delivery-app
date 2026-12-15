@@ -119,7 +119,7 @@ function createApp(db) {
     const lat = Number(b?.lat);
     const lng = Number(b?.lng);
     if (b?.lat == null || b?.lng == null || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
-    const acc = Number(b.accuracy);
+    const acc = b.accuracy == null || b.accuracy === '' ? NaN : Number(b.accuracy);
     return { lat, lng, accuracy: Number.isFinite(acc) && acc >= 0 ? Math.min(acc, 100000) : null };
   }
   function saveRiderFix(riderId, fix) {
@@ -148,12 +148,16 @@ function createApp(db) {
     const data = readToken(token);
     if (data) {
       const u = db.prepare('SELECT * FROM users WHERE id = ?').get(data.uid);
-      if (u && u.status !== 'suspended') req.user = u;
+      if (u) req.user = u;
     }
     next();
   }
   const requireRole = (...roles) => (req, _res, next) => {
     if (!req.user) return next(new HttpError(401, 'Please sign in'));
+    // Suspended accounts may only ask "who am I?", so the app can explain instead of failing silently.
+    if (req.user.status === 'suspended' && !req.allowSuspended) {
+      return next(new HttpError(403, 'This account is suspended. Please contact Hatid support.'));
+    }
     if (roles.length && !roles.includes(req.user.role)) return next(new HttpError(403, 'Not allowed for your account'));
     if (['rider', 'merchant'].includes(req.user.role) && req.user.status !== 'active' && !req.allowPending) {
       return next(new HttpError(403, `Your ${req.user.role === 'rider' ? 'rider' : 'business'} account is waiting for admin approval`));
@@ -225,7 +229,7 @@ function createApp(db) {
     return { token: issueToken(u), user: publicUser(u) };
   }));
 
-  api.get('/me', (req, _res, next) => { req.allowPending = true; next(); }, requireRole(), h((req) => {
+  api.get('/me', (req, _res, next) => { req.allowPending = true; req.allowSuspended = true; next(); }, requireRole(), h((req) => {
     const out = publicUser(req.user);
     if (req.user.role === 'rider') out.rider = db.prepare('SELECT * FROM riders WHERE user_id = ?').get(req.user.id);
     return out;
@@ -364,7 +368,7 @@ function createApp(db) {
   // ---------- rider ----------
   api.post('/rider/status', requireRole('rider'), h((req) => {
     const online = req.body?.online ? 1 : 0;
-    db.prepare('UPDATE riders SET online = ?, last_seen = datetime(\'now\') WHERE user_id = ?').run(online, req.user.id);
+    db.prepare('UPDATE riders SET online = ? WHERE user_id = ?').run(online, req.user.id);
     events.toRole('admin', 'riders', { id: req.user.id, online });
     return db.prepare('SELECT * FROM riders WHERE user_id = ?').get(req.user.id);
   }));

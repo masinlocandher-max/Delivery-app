@@ -32,6 +32,18 @@ Demo accounts (password `password123` for all):
 
 To see the whole flow, open the apps in separate browser windows: sign in as the rider and go online, order from **Lola Nena’s Kusina** as the customer, accept it as the rider, accept and mark it ready as the business owner, then step it through to delivered. Every screen updates live. In the rider app, **Simulate GPS** moves the rider toward the next stop so the customer's map moves even on a desktop.
 
+## Open it on your phone
+
+Phones only share GPS with **https** pages; plain `http://` works for location only on `localhost`. To try the apps on a phone on the same Wi-Fi:
+
+```bash
+# one-time: make a local certificate (mkcert avoids browser warnings: https://github.com/FiloSottile/mkcert)
+mkcert -install && mkcert 192.168.1.20 localhost      # use your computer's Wi-Fi IP
+HTTPS_KEY=192.168.1.20+1-key.pem HTTPS_CERT=192.168.1.20+1.pem npm start
+```
+
+Then open `https://192.168.1.20:3000/customer/` on the phone. Without https the apps still work, but every GPS feature shows "Location needs a secure (https://) connection" — riders can then go online without GPS or use the demo simulator. For a public launch, put the app behind a host that provides https.
+
 ## How an order moves
 
 ```

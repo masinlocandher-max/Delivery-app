@@ -155,9 +155,14 @@ export function modal(title, body, { onClose } = {}) {
   return close;
 }
 
+// A one-time message for the sign-in screen, e.g. why the user was signed out.
+export function setNotice(message) { sessionStorage.setItem('hatid.notice', message); }
+
 // Shared sign-in / sign-up screen. `extra` lets the rider app add vehicle fields.
 export function authScreen({ app, title, tagline, api, session, onReady, allowRegister = true, extraRegisterFields = () => [], demo }) {
   let mode = 'login';
+  const notice = sessionStorage.getItem('hatid.notice');
+  sessionStorage.removeItem('hatid.notice');
   const root = h('div.auth');
   const render = () => {
     const isReg = mode === 'register';
@@ -188,6 +193,7 @@ export function authScreen({ app, title, tagline, api, session, onReady, allowRe
         h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid'),
         h('h1', title),
         h('p.muted', tagline),
+        notice && h('div.notice.bad', { role: 'alert' }, h('span', '⚠️'), h('div', notice)),
         form,
         allowRegister && h('p.switch', isReg ? 'Already have an account? ' : 'New here? ',
           h('button.link', { type: 'button', onclick: () => { mode = isReg ? 'login' : 'register'; render(); } },

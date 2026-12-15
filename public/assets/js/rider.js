@@ -116,7 +116,8 @@ function onOrder(o) {
 
 // ---------- location ----------
 function sendLocation(force) {
-  if (!state.pos || !state.me.rider?.online) return;
+  // Only real, current fixes are sent: never the position remembered from a previous session.
+  if (!state.pos?.at || !state.me.rider?.online) return;
   const now = Date.now();
   if (!force && now - lastSent < 4000) return;
   lastSent = now;
@@ -165,20 +166,60 @@ function gpsPill() {
   const q = gpsQuality();
   return h('span.gps', { id: 'gps-pill', class: q.cls }, h('span.dot', { class: q.cls === 'good' ? 'on' : '' }), q.text);
 }
+// Stays on screen (unlike a toast) until GPS works or the rider picks another option.
 function gpsNotice() {
-  if (!state.me.rider?.online || state.simulate || !state.gpsError) return null;
+  if (state.simulate || !state.gpsError) return null;
+  const online = !!state.me.rider?.online;
   return h('div.notice.bad', { id: 'gps-notice' }, h('span', '⚠️'),
     h('div.grow', h('b', 'We can’t see your location'), h('div', state.gpsError),
-      h('div', { style: { marginTop: '6px', fontSize: '13px' } }, 'Customers and the store can’t track you, and new jobs may go to other riders.'),
+      h('div', { style: { marginTop: '6px', fontSize: '13px' } }, online
+        ? 'Customers and the store can’t track you, and new jobs may go to other riders.'
+        : 'Turn location on for the best jobs. You can still go online without it — ops will see that your location is missing.'),
       h('div.row.wrap', { style: { marginTop: '8px' } },
         h('button.btn.small', { onclick: retryGps }, 'Try again'),
-        h('button.btn.small', { onclick: toggleSimulate }, 'Demo: simulate GPS'))));
+        !online && h('button.btn.small', { onclick: (e) => goOnline(e.target, { skipGps: true }) }, 'Go online without GPS'),
+        h('button.btn.small', { onclick: startDemoGps }, 'Demo: simulate GPS'))));
 }
 async function retryGps(e) {
+  const btn = e?.target;
+  if (btn) btn.disabled = true;
   try {
-    const fix = await busy(e?.target, () => getPosition({ maxAge: 0 }));
-    if (fix) { setPos(fix.lat, fix.lng, fix.accuracy); stopTracking(); startTracking(); render(); }
-  } catch { /* busy() already showed the error */ }
+    const fix = await getPosition({ maxAge: 0 });
+    setPos(fix.lat, fix.lng, fix.accuracy);
+    stopTracking();
+    if (state.me.rider.online) startTracking();
+    toast('Location found', 'green');
+  } catch (err) {
+    state.gpsError = err.message;
+    toast(err.message, 'red');
+  }
+  render();
+}
+async function startDemoGps(e) {
+  if (!state.simulate) toggleSimulate();
+  if (!state.me.rider.online) await goOnline(e?.target, { skipGps: true });
+}
+
+async function goOnline(btn, { skipGps = false } = {}) {
+  // Riders should share location before taking jobs: it's how customers and stores track them.
+  if (!skipGps && !state.simulate) {
+    if (btn) btn.disabled = true;
+    try {
+      const fix = await getPosition({ maxAge: 0 });
+      setPos(fix.lat, fix.lng, fix.accuracy);
+    } catch (err) {
+      state.gpsError = err.message;
+      if (btn) btn.disabled = false;
+      return render(); // shows the notice with options instead of a disappearing toast
+    }
+  }
+  const r = await busy(btn, () => api('/rider/status', { method: 'POST', body: { online: true } }));
+  if (!r) return;
+  state.me.rider = r;
+  startTracking();
+  sendLocation(true);
+  await refreshJobs();
+  render();
 }
 // Refresh the pill and live distance in place, without redrawing the map.
 function updateGps() {
@@ -266,18 +307,12 @@ function dutyCard() {
       'aria-label': on ? 'Go offline' : 'Go online',
       onclick: async (e) => {
         if (on && state.active) return toast('Finish your current delivery before going offline', 'red');
-        if (!on && !state.simulate) {
-          // Riders need a location before taking jobs: it's how customers and stores track them.
-          try {
-            const fix = await busy(e.target, () => getPosition({ maxAge: 0 }));
-            if (!fix) { state.gpsError = 'Location is needed to go online.'; return render(); }
-            setPos(fix.lat, fix.lng, fix.accuracy);
-          } catch { return; }
-        }
-        const r = await busy(e.target, () => api('/rider/status', { method: 'POST', body: { online: !on } }));
+        if (!on) return goOnline(e.target);
+        const r = await busy(e.target, () => api('/rider/status', { method: 'POST', body: { online: false } }));
         if (!r) return;
         state.me.rider = r;
-        if (r.online) { startTracking(); sendLocation(true); await refreshJobs(); } else { stopTracking(); state.simulate = false; }
+        stopTracking();
+        state.simulate = false;
         render();
       },
     }));
