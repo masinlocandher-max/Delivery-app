@@ -1,5 +1,4 @@
-import {
-  createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
+import { serviceBrand, poweredBy, createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal, formData,
   isActive, time, ago, dateTime, authScreen, cap, plural, parseDate,
   setNotice,
 } from './core.js';
@@ -125,7 +124,7 @@ async function render() {
 function sidebar(stats) {
   const counts = { orders: stats?.waiting_for_rider, riders: stats?.riders_pending, businesses: stats?.merchants_pending };
   return h('aside.side',
-    h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'ops')),
+    serviceBrand("ops"),
     SECTIONS.map(([id, ico, label]) => h('button.nav', { class: state.section === id ? 'active' : '', onclick: () => go(id) },
       h('span', ico), label, counts[id] ? h('span.count', counts[id]) : null)),
     h('div.foot', h('div', state.me.name), h('button.link', { style: { color: '#c9ccd3' }, onclick: logout }, 'Sign out')));

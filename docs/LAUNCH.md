@@ -12,3 +12,6 @@ Use a persistent SQLite volume and a single Node 22.13+ server behind HTTPS. Set
 - Verify GPS on real phones, protect session handling, add monitoring and backups, and run security/functional tests. No launch until these gates pass.
 
 API tests now use a mocked payment provider (not real funds). The admin settlements API records external reconciliation references; it does not transfer or refund money. Use GET /api/admin/settlements and POST /api/admin/settlements/:id/reconcile only after externally confirming actual transfers or refunds. Do not mistake source changes for a verified deployment.
+
+## Masinloc Connect integration
+Hatid is a service under Masinloc Connect, powered by SENZ. Branding uses the canonical public website's locked tokens and the existing mobile app's icon, not a new visual identity. The mobile app has an older ivory palette; use the website palette for Hatid per the supplied tricolor reference. All routes use the same identity. The Connect website and app must link to the verified hosted Hatid URL only after payment and deployment gates pass. This release still uses independent Hatid authentication and SQLite; shared Supabase identity and transactional data migration require a separate architecture review and implementation. No user data is transferred between systems by this branding change.

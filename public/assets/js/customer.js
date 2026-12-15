@@ -1,5 +1,4 @@
-import {
-  createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal,
+import { serviceBrand, poweredBy, createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field, modal,
   STATUS, STEPS, isActive, time, dateTime, ago, authScreen, cap,
   setNotice,
 } from './core.js';
@@ -83,8 +82,8 @@ async function start() {
 function showAuth() {
   mount(root, authScreen({
     app: 'customer', api, session, onReady: start,
-    title: 'Hungry? Need something?',
-    tagline: 'Sign in to order from stores near you and track every step to your door.',
+    title: 'Order from our local stores',
+    tagline: 'Shop local in Masinloc, pay online, and track your delivery.',
   }));
 }
 
@@ -218,7 +217,7 @@ function viewHome() {
   const active = [...state.orders.values()].find((o) => isActive(o.status));
   return [
     h('header.topbar',
-      h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid'),
+      serviceBrand(),
       h('span.faint', `Hi, ${state.me.name.split(' ')[0]}`)),
     h('div.page',
       active && h('button.card.row', { style: { cursor: 'pointer', textAlign: 'left', width: '100%' }, onclick: () => go('track', { orderId: active.id }) },

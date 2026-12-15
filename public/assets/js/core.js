@@ -196,7 +196,8 @@ export function authScreen({ app, title, tagline, api, session, onReady, allowRe
 
     mount(root,
       h('div.auth-card',
-        h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid'),
+        serviceBrand(),
+        h('div.brand-rule',{'aria-hidden':'true'},h('i'),h('i'),h('i')),
         h('h1', title),
         h('p.muted', tagline),
         notice && h('div.notice.bad', { role: 'alert' }, h('span', '⚠️'), h('div', notice)),
@@ -204,8 +205,18 @@ export function authScreen({ app, title, tagline, api, session, onReady, allowRe
         allowRegister && h('p.switch', isReg ? 'Already have an account? ' : 'New here? ',
           h('button.link', { type: 'button', onclick: () => { mode = isReg ? 'login' : 'register'; render(); } },
             isReg ? 'Sign in' : 'Create an account')),
-        demo && mode === 'login' && h('p.demo-note', `Demo account pre-filled: ${demo.email} / ${demo.password}`)));
+        h('a.service-return',{href:'https://www.masinloc-zambales.com/connect.html'},'Back to Masinloc Connect'), poweredBy()));
   };
   render();
   return root;
+}
+
+export function serviceBrand(role='') {
+  return h('a.brand',{href:'/', 'aria-label':'Hatid, Masinloc Connect'},
+    h('span.brand-mark',h('img',{src:'/assets/brand/masinloc-connect-icon.png',alt:''})),
+    h('span.brand-text',h('b','Hatid'+(role?' · '+role:'')),h('small','Masinloc Connect')));
+}
+export function poweredBy(){
+  return h('a.powered-by',{href:'https://senzpr.com/',target:'_blank',rel:'noopener noreferrer'},
+    h('span','Powered by'),h('img',{src:'/assets/brand/senz-mark.png',alt:''}),h('b','SENZ'));
 }

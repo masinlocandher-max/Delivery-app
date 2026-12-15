@@ -1,5 +1,4 @@
-import {
-  createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field,
+import { serviceBrand, poweredBy, createSession, createApi, connectEvents, h, mount, money, badge, toast, busy, field,
   STATUS, isActive, ago, dateTime, authScreen, cap,
 } from './core.js';
 import { createMap } from './map.js';
@@ -60,7 +59,7 @@ function showAuth() {
     h('option', { value: 'motorcycle' }, 'Motorcycle'), h('option', { value: 'bicycle' }, 'Bicycle'), h('option', { value: 'car' }, 'Car'));
   mount(root, authScreen({
     app: 'rider', api, session, onReady: start,
-    title: 'Ride with Hatid',
+    title: 'Deliver with Hatid',
     tagline: 'Choose your hours, see the pay before you accept, and get paid for every trip.',
     extraRegisterFields: () => [
       field('Vehicle', vehicle),
@@ -79,7 +78,7 @@ function logout() {
 
 function renderPending() {
   mount(root, h('div.phone',
-    h('header.topbar', h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'rider'))),
+    h('header.topbar', serviceBrand("rider")),
     h('div.page',
       h('div.empty', h('div.big', '⏳'),
         h('h2', state.me.status === 'suspended' ? 'Account suspended' : 'Almost there'),
@@ -320,7 +319,7 @@ function dutyCard() {
 // ---------- jobs ----------
 function viewJobs() {
   const head = h('header.topbar',
-    h('a.brand', { href: '/' }, h('span.brand-mark', 'h'), 'hatid', h('small', 'rider')),
+    serviceBrand("rider"),
     h('span.faint', state.me.name.split(' ')[0]));
   if (state.active) return [head, h('div.page', dutyCard(), h('div.map.tall', { id: 'job-map' }), h('div.stack', { id: 'job-info' }))];
 
